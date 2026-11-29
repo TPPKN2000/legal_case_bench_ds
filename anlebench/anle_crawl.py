@@ -44,7 +44,8 @@ def make_session():
         s.mount("https://", _TS())
     except Exception:
         pass
-    s.headers.update({"User-Agent": "Mozilla/5.0 (research; an-le-bench) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+    s.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                       "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.5"})
     return s
 
@@ -61,9 +62,11 @@ def fetch(session, url: str, cache_dir, delay=(2.0, 4.0), timeout=(15, 90), retr
             time.sleep(random.uniform(*delay))
             r = session.get(url, timeout=timeout)
             if r.status_code == 200:
-                r.encoding = r.encoding or "utf-8"
-                atomic_write_text(cf, r.text)
-                return r.text
+                # requests mặc định ISO-8859-1 khi Content-Type thiếu charset → hỏng tiếng Việt; chỉ tin charset khi header khai báo rõ
+                enc = r.encoding if "charset" in (r.headers.get("Content-Type", "") or "").lower() and r.encoding else "utf-8"
+                text = r.content.decode(enc, errors="replace")
+                atomic_write_text(cf, text)
+                return text
             last = f"HTTP {r.status_code}"
             if r.status_code in (403, 429, 500, 502, 503):
                 time.sleep(20 * (i + 1))
@@ -417,6 +420,9 @@ def find_pdf_candidates(html: str, page_url: str) -> list[str]:
         cands.append(full)
     for tag in soup.find_all(["iframe", "embed", "object", "source"]):
         add(tag.get("src") or tag.get("data"))
+    pane = soup.find(id="filetaive")                      # tab 'Tải về': lấy MỌI link (tên file có thể không chứa 'pdf'/'download')
+    for a in (pane.find_all("a", href=True) if pane else []):
+        add(a["href"])
     for a in soup.find_all("a", href=True):
         lab = a.get_text(" ", strip=True).lower(); h = a["href"]
         if re.search(r"\.pdf|download|taive|tai-ve|showproperty|nodeid|ucm|getfile|attachment|content/conn", h, re.I) \
@@ -470,7 +476,8 @@ _PDFISH = re.compile(r"\.pdf(\?|$)|/content/conn/|[?&]download|getfile|showprope
 
 
 def _ensure_playwright(log=print):
-    """Cài playwright + Chromium nếu thiếu (một lần mỗi tiến trình)."""
+    """Cài playwright (+ Chromium của playwright nếu cài được) một lần mỗi tiến trình. Không ném lỗi khi chỉ thiếu Chromium:
+    worker còn thử Chrome/Edge có sẵn trên máy (channel=chrome|msedge) hoặc ANLE_CHROMIUM_PATH."""
     global _PW_READY
     if _PW_READY: return
     try:
@@ -481,22 +488,54 @@ def _ensure_playwright(log=print):
             if subprocess.run([sys.executable, "-m", "pip", "install", "-q", "playwright", *extra], capture_output=True).returncode == 0:
                 break
         else:
-            raise RuntimeError("Không cài được playwright:  pip install playwright && python -m playwright install chromium")
-    r = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        raise RuntimeError("Không cài được Chromium cho playwright:\n" + (r.stderr or r.stdout)[-600:] +
-                           "\n→ Chạy tay:  python -m playwright install chromium   (Linux/Colab: thêm --with-deps)")
+            raise RuntimeError("Không cài được playwright:  pip install playwright   (rồi:  python -m playwright install chromium)")
+    if not os.environ.get("ANLE_CHROMIUM_PATH"):
+        r = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            log("[browser] CẢNH BÁO không cài được Chromium của playwright (" + (r.stderr or r.stdout)[-200:].strip().replace("\n", " ") +
+                ") → sẽ thử Chrome/Edge có sẵn trên máy. Chạy tay:  python -m playwright install chromium")
     _PW_READY = True
 
 
+# Lấy PDF thẳng từ PDF.js đang hiển thị trong trang (không phụ thuộc URL/Range/cookie):
+_GETDATA_JS = """async () => {
+  const app = window.PDFViewerApplication;
+  if (!app) return null;
+  const url = app.url || app.baseUrl || null;
+  if (!app.pdfDocument) return {url: url, b64: null};
+  const d = await app.pdfDocument.getData();
+  let s = ''; const CH = 0x8000;
+  for (let i = 0; i < d.length; i += CH) s += String.fromCharCode.apply(null, d.subarray(i, i + CH));
+  return {url: url, b64: btoa(s)};
+}"""
+
+
+def _launch_attempts() -> list[tuple[str, dict]]:
+    out = []
+    exe = os.environ.get("ANLE_CHROMIUM_PATH")
+    if exe: out.append((f"executable_path={exe}", {"executable_path": exe}))
+    out += [("chromium của playwright", {}), ("channel=chrome", {"channel": "chrome"}), ("channel=msedge", {"channel": "msedge"})]
+    return out
+
+
 def _browser_worker(url: str, out_path: str, debug_path: str, wait_s: float = 30, headless: bool = True) -> int:
-    """Chạy TRONG tiến trình con: mở `url`, bắt PDF → ghi out_path; luôn ghi debug (request, frame, HTML đã render)."""
+    """Chạy TRONG tiến trình con: mở `url`, lấy PDF → ghi out_path; luôn ghi debug (request, frame, HTML đã render).
+    Thứ tự: (A) PDF.js `getData()` trong khung viewer → (B) response PDF đầy đủ → (C) tải lại các URL ứng viên bằng cookie phiên
+    → (D) quét DOM + tab 'Tải về'."""
+    import base64
     from playwright.sync_api import sync_playwright
-    st = {"pdf": None, "pdf_url": None}; seen: list[dict] = []; cands: list[str] = []
-    dbg = {"url": url, "requests": seen, "frames": [], "dom": [], "cands": cands, "tried": [], "error": None}
+    from urllib.parse import unquote as _uq, urljoin as _uj
+    st = {"pdf": None, "pdf_url": None, "how": None}; seen: list[dict] = []; cands: list[str] = []
+    dbg = {"url": url, "launch": [], "requests": seen, "frames": [], "dom": [], "cands": cands, "tried": [], "viewer": [], "error": None}
+
+    _STATIC = re.compile(r"\.(js|mjs|css|png|gif|jpe?g|svg|ico|woff2?|ttf|ftl|json|wasm|map|html?)(\?|$)", re.I)
 
     def add(u):
-        if u and u not in cands and not u.startswith(("data:", "javascript:", "about:", "blob:")): cands.append(u)
+        if u and u not in cands and not u.startswith(("data:", "javascript:", "about:", "blob:")) and not _STATIC.search(u): cands.append(u)
+
+    def add_from_viewer_url(u):
+        m = re.search(r"[?&](?:file|src|url)=([^&]+)", u or "")
+        if m: add(_uj(u, _uq(m.group(1))))
 
     def on_resp(r):
         try:
@@ -506,57 +545,92 @@ def _browser_worker(url: str, out_path: str, debug_path: str, wait_s: float = 30
                 add(r.url)
                 if r.status == 200 and st["pdf"] is None:
                     body = r.body()
-                    if body[:4] == b"%PDF": st["pdf"], st["pdf_url"] = body, r.url
+                    if body[:4] == b"%PDF": st["pdf"], st["pdf_url"], st["how"] = body, r.url, "response-200"
         except Exception:
             pass
 
     code = 1
     with sync_playwright() as p:
-        b = p.chromium.launch(headless=headless, args=["--disable-blink-features=AutomationControlled"])
+        args = ["--disable-blink-features=AutomationControlled"]
+        if hasattr(os, "geteuid") and os.geteuid() == 0: args.append("--no-sandbox")          # root (Docker/Colab)
+        args += os.environ.get("ANLE_CHROMIUM_ARGS", "").split()
+        b = None
+        for name, kw in _launch_attempts():
+            try:
+                b = p.chromium.launch(headless=headless, args=args, **kw); dbg["launch"].append(f"OK {name}"); break
+            except Exception as e:
+                dbg["launch"].append(f"LỖI {name}: {str(e).strip().splitlines()[0][:160] if str(e).strip() else repr(e)}")
+        if b is None:
+            dbg["error"] = "không khởi chạy được trình duyệt nào"
+            Path(debug_path).write_text(json.dumps(dbg, ensure_ascii=False, indent=1), encoding="utf-8"); return 3
         try:
-            ctx = b.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-                                locale="vi-VN", ignore_https_errors=True)
+            ctx = b.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                                locale="vi-VN", ignore_https_errors=True, accept_downloads=True)
             page = ctx.new_page(); page.on("response", on_resp)
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=90000)
             except Exception as e:
                 dbg["error"] = f"goto: {e!r}"[:300]
+
+            def from_viewer():
+                """(A) quét mọi frame tìm PDFViewerApplication; lấy bytes bằng getData()."""
+                for fr in page.frames:
+                    try:
+                        res = fr.evaluate(_GETDATA_JS)
+                    except Exception as e:
+                        dbg["viewer"].append({"frame": (fr.url or "")[:200], "error": repr(e)[:120]}); continue
+                    if not res: continue
+                    if res.get("url"): add(_uj(fr.url or url, res["url"])); dbg["viewer"].append({"frame": (fr.url or "")[:200], "pdf.js_url": res["url"][:300], "got_bytes": bool(res.get("b64"))})
+                    if res.get("b64"):
+                        data = base64.b64decode(res["b64"])
+                        if data[:4] == b"%PDF": return data
+                return None
+
             t0 = time.time()
             while st["pdf"] is None and time.time() - t0 < wait_s:
-                page.wait_for_timeout(500)
-                if cands and time.time() - t0 > 6: break           # đã thấy request PDF nhưng chưa có thân đầy đủ → thôi chờ, tải lại bên dưới
+                data = from_viewer()
+                if data: st["pdf"], st["pdf_url"], st["how"] = data, "pdf.js getData()", "pdfjs-getData"; break
+                if time.time() - t0 > 8:                       # không thấy khung viewer sau 8s nhưng có sẵn link tải → thôi chờ
+                    try:
+                        n_links = page.eval_on_selector_all("#filetaive a[href]", "els => els.length")
+                    except Exception:
+                        n_links = 0
+                    if cands or n_links: break
+                page.wait_for_timeout(1000)
+
             def dom_scan():
                 try:
                     for u in page.eval_on_selector_all("iframe,embed,object,source", "els => els.map(e => e.src || e.data || '')") or []:
-                        dbg["dom"].append(u); add(u)
-                        m = re.search(r"[?&](?:file|src|url)=([^&]+)", u or "")
-                        if m:
-                            from urllib.parse import unquote as _uq, urljoin as _uj
-                            add(_uj(u, _uq(m.group(1))))
-                    for u in page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)") or []:
-                        if _PDFISH.search(u or ""): dbg["dom"].append(u); add(u)
+                        dbg["dom"].append(u); add(u); add_from_viewer_url(u)
+                    for u in page.eval_on_selector_all("#filetaive a[href], a[href]", "els => els.map(e => e.href)") or []:
+                        if _PDFISH.search(u or "") or "filetaive" in (u or ""): dbg["dom"].append(u)
+                        if _PDFISH.search(u or ""): add(u)
+                    for u in page.eval_on_selector_all("#filetaive a[href]", "els => els.map(e => e.href)") or []:
+                        add(u)                                              # mọi link trong tab 'Tải về'
                 except Exception as e:
                     dbg["error"] = (dbg["error"] or "") + f" dom_scan: {e!r}"[:200]
             dbg["frames"] = [f.url for f in page.frames]
-            for fu in dbg["frames"]:
-                m = re.search(r"[?&](?:file|src|url)=([^&]+)", fu or "")
-                if m:
-                    from urllib.parse import unquote as _uq, urljoin as _uj
-                    add(_uj(fu, _uq(m.group(1))))
+            for fu in dbg["frames"]: add_from_viewer_url(fu)
             dom_scan()
-            if st["pdf"] is None:                                    # tab "Tải về": có thể là link hoặc tải trực tiếp
+            if st["pdf"] is None:                                           # tab "Tải về": link hoặc tải trực tiếp
                 try:
-                    page.get_by_text("Tải về", exact=True).first.click(timeout=5000)
-                    page.wait_for_timeout(1500); dom_scan()
+                    with page.expect_download(timeout=6000) as dl:
+                        page.get_by_text("Tải về", exact=True).first.click(timeout=4000)
+                    fp = dl.value.path()
+                    if fp and Path(fp).read_bytes()[:4] == b"%PDF": st["pdf"], st["pdf_url"], st["how"] = Path(fp).read_bytes(), "download-event", "download-event"
                 except Exception:
-                    pass
-            for u in list(cands):                                    # tải đầy đủ bằng cookie của phiên trình duyệt (khi chỉ có 206/URL)
+                    try:
+                        page.get_by_text("Tải về", exact=True).first.click(timeout=3000); page.wait_for_timeout(1500)
+                    except Exception:
+                        pass
+                    dom_scan()
+            for u in list(cands):                                           # (C) tải đầy đủ bằng cookie của phiên trình duyệt
                 if st["pdf"] is not None: break
                 try:
                     r = ctx.request.get(u, headers={"Referer": url}, timeout=60000)
                     body = r.body() if r.ok else b""
                     dbg["tried"].append({"url": u[:300], "status": r.status, "pdf": body[:4] == b"%PDF"})
-                    if body[:4] == b"%PDF": st["pdf"], st["pdf_url"] = body, u
+                    if body[:4] == b"%PDF": st["pdf"], st["pdf_url"], st["how"] = body, u, "request-get"
                 except Exception as e:
                     dbg["tried"].append({"url": u[:300], "error": repr(e)[:120]})
             try:
@@ -566,13 +640,25 @@ def _browser_worker(url: str, out_path: str, debug_path: str, wait_s: float = 30
         finally:
             b.close()
     if st["pdf"]:
-        Path(out_path).write_bytes(st["pdf"]); dbg["pdf_url"] = st["pdf_url"]; dbg["pdf_bytes"] = len(st["pdf"]); code = 0
+        Path(out_path).write_bytes(st["pdf"]); dbg["pdf_url"] = st["pdf_url"]; dbg["pdf_bytes"] = len(st["pdf"]); dbg["how"] = st["how"]; code = 0
     Path(debug_path).write_text(json.dumps(dbg, ensure_ascii=False, indent=1), encoding="utf-8")
     return code
 
 
+def _debug_summary(dbg_path) -> str:
+    """Tóm tắt file debug để in thẳng vào thông báo lỗi (người dùng không cần mở file)."""
+    try:
+        j = json.loads(Path(dbg_path).read_text(encoding="utf-8"))
+    except Exception:
+        return "(không đọc được file debug)"
+    reqs = j.get("requests", [])
+    top = [f"{r['status']} {r['ct'][:20]} {r['url'][:110]}" for r in reqs if not re.search(r"\.(js|css|png|gif|jpe?g|svg|woff2?|ico)(\?|$)", r["url"], re.I)][:10]
+    return ("launch=" + " | ".join(j.get("launch", [])) + f"; frames={j.get('frames', [])[:4]}; viewer={j.get('viewer', [])[:3]}; "
+            f"cands={j.get('cands', [])[:5]}; tried={j.get('tried', [])[:4]}; error={j.get('error')}; requests(không tính js/css/ảnh)={top}")
+
+
 def browser_fetch_pdf(url: str, cache_dir, wait_s: float = 30, timeout_s: float = 240, log=print) -> tuple[bytes, str]:
-    """Mở trang bằng Chromium (tiến trình con) → (bytes PDF, url PDF). Ném PdfNotFound kèm đường dẫn file debug."""
+    """Mở trang bằng trình duyệt (tiến trình con) → (bytes PDF, url PDF). Ném PdfNotFound kèm tóm tắt debug."""
     cache_dir = ensure_dir(cache_dir)
     dd = DDOC_RE.search(url); tag = dd.group(1) if dd else sha1(url)[:10]
     out = Path(cache_dir) / f"{tag}.browser.pdf"; dbg = Path(cache_dir) / f"debug_browser_{tag}.json"
@@ -588,10 +674,11 @@ def browser_fetch_pdf(url: str, cache_dir, wait_s: float = 30, timeout_s: float 
         raise PdfNotFound(f"trình duyệt quá {timeout_s}s cho {url}; debug: {dbg}")
     if r.returncode == 0 and out.exists() and out.read_bytes()[:4] == b"%PDF":
         pu = "browser"
-        try: pu = json.loads(dbg.read_text(encoding="utf-8")).get("pdf_url") or "browser"
+        try: j = json.loads(dbg.read_text(encoding="utf-8")); pu = f"{j.get('how')}:{j.get('pdf_url') or ''}"
         except Exception: pass
         return out.read_bytes(), pu
-    raise PdfNotFound(f"trình duyệt không bắt được PDF cho {url}; debug (gửi file này): {dbg} và {dbg.with_suffix('.html')}; stderr: {(r.stderr or r.stdout)[-300:]}")
+    raise PdfNotFound(f"trình duyệt không lấy được PDF cho {url} (rc={r.returncode}). {_debug_summary(dbg)}. "
+                      f"Gửi 2 file: {dbg} và {dbg.with_suffix('.html')}. stderr: {(r.stderr or r.stdout)[-300:].strip()}")
 
 
 def parse_anle_page(html: str, url: str, session=None, cache_dir=None, delay=(1.0, 2.0)) -> tuple[dict | None, list[str]]:
@@ -701,7 +788,11 @@ def crawl(urls: list[str], out_jsonl, cache_dir, session=None, delay=(2.0, 4.0),
             if progress: progress.update(stage, done=len(done_ids), total=len(urls))
         except Exception as e:
             consec += 1; errs.append({"url": u, "error": repr(e)[:300]})
-            log(f"  [{k}/{len(todo)}] LỖI {u}: {e!r}"[:300])
+            log(f"  [{k}/{len(todo)}] LỖI {u}: {e!r}"[:3000])
+            try:
+                append_jsonl(Path(cache_dir) / "crawl_errors.jsonl", [{"url": u, "error": repr(e)[:6000], "t": now_iso()}])
+            except Exception:
+                pass
             if consec >= max_consec_err:
                 if progress: progress.pause(stage, f"{consec} lỗi liên tiếp (có thể bị chặn IP)", done=len(done_ids), total=len(urls), errors=len(errs))
                 log("[crawl] dừng vì lỗi liên tiếp — kiểm tra mạng/IP rồi chạy lại (phần đã xong được giữ)"); break
