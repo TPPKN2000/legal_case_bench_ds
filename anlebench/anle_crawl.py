@@ -430,12 +430,6 @@ def find_pdf_candidates(html: str, page_url: str) -> list[str]:
             add(h)
     for m in re.finditer(r"""["'(]([^"'()\s<>]+\.pdf[^"'()\s<>]*)""", html, re.I): add(m.group(1))
     for m in re.finditer(r"""[?&;](?:file|src)=([^&"'\s<>]+)""", html, re.I): add(unquote(m.group(1)))
-    mm = DDOC_RE.search(page_url)
-    if mm:      # suy đoán (chưa kiểm chứng) — chỉ thử sau cùng
-        d = mm.group(1)
-        for g in (f"{PORTAL}/webcenter/content/conn/UCM/uuid/dDocName:{d}?download", f"{PORTAL}/webcenter/content/conn/UCM/uuid/dDocName:{d}",
-                  f"{PORTAL}/webcenter/portal/anle/ShowProperty?nodeId=/UCMServer/{d}"):
-            cands.append(g)
     seen, out = set(), []
     for c in cands:
         if c not in seen and c.rstrip("/") != page_url.rstrip("/"):
@@ -524,6 +518,8 @@ def _browser_worker(url: str, out_path: str, debug_path: str, wait_s: float = 30
     → (D) quét DOM + tab 'Tải về'."""
     import base64
     from playwright.sync_api import sync_playwright
+    out_path, debug_path = str(Path(out_path).resolve()), str(Path(debug_path).resolve())
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True); Path(debug_path).parent.mkdir(parents=True, exist_ok=True)
     from urllib.parse import unquote as _uq, urljoin as _uj
     st = {"pdf": None, "pdf_url": None, "how": None}; seen: list[dict] = []; cands: list[str] = []
     dbg = {"url": url, "launch": [], "requests": seen, "frames": [], "dom": [], "cands": cands, "tried": [], "viewer": [], "error": None}
@@ -659,9 +655,9 @@ def _debug_summary(dbg_path) -> str:
 
 def browser_fetch_pdf(url: str, cache_dir, wait_s: float = 30, timeout_s: float = 240, log=print) -> tuple[bytes, str]:
     """Mở trang bằng trình duyệt (tiến trình con) → (bytes PDF, url PDF). Ném PdfNotFound kèm tóm tắt debug."""
-    cache_dir = ensure_dir(cache_dir)
+    cache_dir = Path(ensure_dir(cache_dir)).resolve()           # TUYỆT ĐỐI: tiến trình con chạy với cwd khác cwd của notebook
     dd = DDOC_RE.search(url); tag = dd.group(1) if dd else sha1(url)[:10]
-    out = Path(cache_dir) / f"{tag}.browser.pdf"; dbg = Path(cache_dir) / f"debug_browser_{tag}.json"
+    out = cache_dir / f"{tag}.browser.pdf"; dbg = cache_dir / f"debug_browser_{tag}.json"
     if out.exists() and out.read_bytes()[:4] == b"%PDF":
         return out.read_bytes(), "browser-cache"
     _ensure_playwright(log)
@@ -690,6 +686,8 @@ def parse_anle_page(html: str, url: str, session=None, cache_dir=None, delay=(1.
         return rec, warns + ["trang không có văn bản án lệ trong HTML (cần session + cache_dir để thử PDF)"]
     global _PREFER_BROWSER
     data = pdf_url = None; req_err = None
+    if "AdfLoopbackUtils" in html:        # Oracle ADF: HTML tĩnh chỉ là stub JS đặt cookie rồi chuyển hướng → requests vô dụng
+        _PREFER_BROWSER = True
     if BROWSER_MODE != "only" and not _PREFER_BROWSER:
         cands = find_pdf_candidates(html, url)
         try:
