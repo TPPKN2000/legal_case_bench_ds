@@ -266,7 +266,8 @@ def parse_anle_lines(lines: list[str], url: str | None = None, hint: tuple | Non
     # --- quy định pháp luật liên quan
     qd, _, _ = block("quydinh"); refs = []
     for ln in qd or []:
-        s = re.sub(r"^[-–•*\s]+", "", ln).strip()
+        s = re.sub(r"^[-–•*_\s]+", "", ln).strip()
+        if len(s) < 6 or not re.search(r"[^\W\d_]{3}", s) or fold(s).startswith(("an le nay do", "an le nay duoc")): continue   # rác OCR / chú thích cuối trang
         if not s: continue
         if refs and not re.search(r"[.;:]$", refs[-1]) and s[:1].islower():
             refs[-1] += " " + s
@@ -347,16 +348,188 @@ def _pdf_lib():
     raise RuntimeError("Cần PyMuPDF hoặc pypdf để đọc PDF án lệ:  pip install pymupdf")
 
 
-def pdf_pages_text(data: bytes) -> list[str]:
+# ------------------------------------------------------------------ OCR (PDF scan không có lớp chữ)
+#   ANLE_OCR=auto (mặc định) | off ;  TESSERACT_CMD=<đường dẫn tesseract> ;  ANLE_TESSDATA=<thư mục chứa vie.traineddata>
+#   ANLE_OCR_DPI=300 ; ANLE_OCR_WORKERS=4 ; ANLE_OCR_MODEL=best|fast
+OCR_MODE = os.environ.get("ANLE_OCR", "auto").lower()
+_TESS_CACHE: dict = {}
+_NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}      # Windows: không bật cửa sổ console cho tiến trình con
+_TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_{model}/main/vie.traineddata"
+
+
+def _find_tesseract() -> str:
+    import shutil
+    cands = [os.environ.get("TESSERACT_CMD"), shutil.which("tesseract"),
+             r"C:\Program Files\Tesseract-OCR\tesseract.exe", r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+             os.path.expandvars(r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"), "/usr/bin/tesseract", "/usr/local/bin/tesseract", "/opt/homebrew/bin/tesseract"]
+    for c in cands:
+        if c and Path(c).exists(): return str(c)
+    raise RuntimeError("PDF án lệ là bản scan (không có lớp chữ) → cần OCR nhưng chưa tìm thấy Tesseract.\n"
+                       "  Windows:  winget install -e --id UB-Mannheim.TesseractOCR   (rồi mở lại terminal/Jupyter)\n"
+                       "  Ubuntu/Colab:  apt-get install -y tesseract-ocr\n"
+                       "  macOS:  brew install tesseract\n"
+                       "  Hoặc đặt biến môi trường TESSERACT_CMD=<đường dẫn tesseract.exe>. Dữ liệu tiếng Việt (vie) sẽ được tự tải về.")
+
+
+def _tess_env(cache_dir) -> tuple[str, list[str], dict]:
+    """(đường dẫn tesseract, tham số --tessdata-dir nếu cần, env). Tự tải vie.traineddata nếu máy chưa có."""
+    key = "tess"
+    if key in _TESS_CACHE: return _TESS_CACHE[key]
+    exe = _find_tesseract()
+    env = dict(os.environ, OMP_THREAD_LIMIT="1")
+    flags: list[str] = []
+    td = os.environ.get("ANLE_TESSDATA")
+    if td: flags = ["--tessdata-dir", td]
+    def langs(extra):
+        r = subprocess.run([exe, "--list-langs", *extra], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, **_NOWIN)
+        return set((r.stdout or "").split()[1:]) | set((r.stderr or "").split())
+    if "vie" not in langs(flags):
+        model = os.environ.get("ANLE_OCR_MODEL", "best")
+        d = Path(ensure_dir(Path(cache_dir) / "tessdata")); f = d / "vie.traineddata"
+        if not f.exists() or f.stat().st_size < 400_000:
+            import urllib.request
+            url = _TESSDATA_URL.format(model=model)
+            try:
+                with urllib.request.urlopen(url, timeout=180) as r_, open(f.with_suffix(".tmp"), "wb") as o: shutil_copy(r_, o)
+                f.with_suffix(".tmp").replace(f)
+            except Exception as e:
+                raise RuntimeError(f"Tesseract chưa có dữ liệu tiếng Việt (vie) và không tự tải được từ {url}: {e!r}\n"
+                                   f"→ Tải tay vie.traineddata vào một thư mục rồi đặt ANLE_TESSDATA=<thư mục đó>.")
+        flags = ["--tessdata-dir", str(d)]
+    _TESS_CACHE[key] = (exe, flags, env)
+    return _TESS_CACHE[key]
+
+
+def shutil_copy(src, dst, n=1 << 20):
+    while True:
+        b = src.read(n)
+        if not b: break
+        dst.write(b)
+
+
+def _tsv_to_text(tsv: str) -> tuple[str, list[float]]:
+    """TSV của tesseract → (văn bản theo dòng, độ tin cậy từng từ)."""
+    if not tsv.startswith("level"):                      # tesseract trả văn bản thường (không có TSV) → vẫn dùng được, không có độ tin cậy
+        return tsv.strip(), []
+    lines: dict = {}; order = []
+    for row in tsv.splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) < 12 or c[0] != "5": continue
+        txt = c[11].strip()
+        if not txt: continue
+        k = (c[2], c[3], c[4])
+        if k not in lines: lines[k] = []; order.append(k)
+        try: lines[k].append((txt, float(c[10])))
+        except ValueError: lines[k].append((txt, -1.0))
+    return "\n".join(" ".join(w for w, _ in lines[k]) for k in order), [cf for k in order for _, cf in lines[k] if cf >= 0]
+
+
+def _render_page_png(doc, lib, i: int, dpi: int, out_png: str):
+    """Trang PDF → PNG xám: lấy kênh ĐỎ (con dấu đỏ biến mất, chữ đen giữ nguyên) + tăng tương phản + làm nét."""
+    page = doc[i]
+    try:
+        from PIL import Image, ImageOps, ImageFilter
+    except ImportError:
+        for extra in ([], ["--break-system-packages"]):
+            if subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pillow", *extra], capture_output=True).returncode == 0: break
+        try:
+            from PIL import Image, ImageOps, ImageFilter
+        except ImportError:
+            page.get_pixmap(dpi=dpi, colorspace=lib.csGRAY).save(out_png); return
+    pix = page.get_pixmap(dpi=dpi, colorspace=lib.csRGB)
+    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).split()[0]
+    ImageOps.autocontrast(im, cutoff=2).filter(ImageFilter.SHARPEN).save(out_png)
+
+
+def ocr_pdf_pages(data: bytes, page_idx: list[int], cache_dir, log=print) -> tuple[dict[int, str], dict]:
+    """OCR các trang `page_idx` của PDF → ({chỉ_số_trang: văn bản}, thống kê). Kết quả cache theo hash PDF."""
+    import hashlib, tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    kind, lib = _pdf_lib()
+    if kind != "pymupdf":
+        for extra in ([], ["--break-system-packages"]):
+            if subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pymupdf", *extra], capture_output=True).returncode == 0: break
+        kind, lib = _pdf_lib()
+        if kind != "pymupdf": raise RuntimeError("OCR cần PyMuPDF để dựng ảnh trang:  pip install pymupdf")
+    dpi = int(os.environ.get("ANLE_OCR_DPI", "300")); model = os.environ.get("ANLE_OCR_MODEL", "best")
+    cache_dir = Path(ensure_dir(cache_dir)).resolve()
+    cf = cache_dir / f"ocr_{hashlib.sha1(data).hexdigest()[:16]}_{dpi}_{model}.json"
+    store: dict = {}
+    if cf.exists():
+        try: store = json.loads(cf.read_text(encoding="utf-8"))
+        except Exception: store = {}
+    todo = [i for i in page_idx if str(i) not in store]
+    if todo:
+        exe, flags, env = _tess_env(cache_dir)
+        doc = lib.open(stream=data, filetype="pdf")
+        tmp = Path(tempfile.mkdtemp(prefix="anle_ocr_"))
+        for i in todo: _render_page_png(doc, lib, i, dpi, str(tmp / f"p{i}.png"))          # dựng ảnh tuần tự (PyMuPDF không an toàn đa luồng)
+        def run(i):
+            r = subprocess.run([exe, str(tmp / f"p{i}.png"), "stdout", "-l", "vie", "--psm", "4", *flags, "-c", "tessedit_create_tsv=1"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, **_NOWIN)
+            if r.returncode != 0: raise RuntimeError(f"tesseract lỗi trang {i + 1}: {(r.stderr or '')[-300:]}")
+            text, confs = _tsv_to_text(r.stdout)
+            return i, {"text": text, "n_words": len(confs), "n_low": sum(1 for c in confs if c < 60), "conf_sum": round(sum(confs), 1)}
+        workers = int(os.environ.get("ANLE_OCR_WORKERS", min(4, os.cpu_count() or 2)))
+        log(f"  [ocr] {len(todo)} trang, {workers} luồng, dpi={dpi}, model={model} ...")
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for i, res in ex.map(run, todo): store[str(i)] = res
+        try: atomic_write_text(cf, json.dumps(store, ensure_ascii=False))
+        except Exception: pass
+        import shutil as _sh; _sh.rmtree(tmp, ignore_errors=True)
+    used = [store[str(i)] for i in page_idx]
+    nw = sum(u["n_words"] for u in used) or 1
+    stats = {"engine": "tesseract", "lang": "vie", "dpi": dpi, "model": model, "n_pages": len(page_idx),
+             "mean_conf": round(sum(u["conf_sum"] for u in used) / nw, 1), "low_conf_pct": round(100 * sum(u["n_low"] for u in used) / nw, 1)}
+    return {i: store[str(i)]["text"] for i in page_idx}, stats
+
+
+def pdf_pages_text(data: bytes, cache_dir=None, info: dict | None = None, log=print) -> list[str]:
+    """Văn bản từng trang. Trang không có lớp chữ (PDF scan) → OCR bằng Tesseract (tắt bằng ANLE_OCR=off)."""
     kind, lib = _pdf_lib()
     if kind == "pymupdf":
         doc = lib.open(stream=data, filetype="pdf")
         pages = [p.get_text("text") for p in doc]
     else:
         pages = [(p.extract_text() or "") for p in lib.PdfReader(io.BytesIO(data)).pages]
+    if info is not None: info["origin"] = "text"
+    need = [i for i, p in enumerate(pages) if len(p.strip()) < 30]
+    if need:
+        if OCR_MODE == "off":
+            if sum(len(p.strip()) for p in pages) < 200: raise ValueError("PDF không có lớp chữ (bản scan) và OCR đang tắt (ANLE_OCR=off)")
+        else:
+            texts, stats = ocr_pdf_pages(data, need, cache_dir or ".", log=log)
+            for i, t in texts.items(): pages[i] = t
+            if info is not None: info.update(stats, origin="ocr" if len(need) == len(pages) else "mixed")
     if sum(len(p.strip()) for p in pages) < 200:
-        raise ValueError("PDF không có lớp chữ (có thể là bản scan) — cần OCR")
+        raise ValueError("PDF không có chữ (kể cả sau OCR)")
     return pages
+
+
+def ocr_sanity(rec: dict) -> list[str]:
+    """Kiểm tra chéo các giá trị dễ bị OCR đọc sai chữ số (ngày thông qua / ngày công bố)."""
+    import datetime as dt, itertools
+    w = []
+    a, b = rec.get("ngay_thong_qua"), (rec.get("quyet_dinh_cong_bo") or {}).get("ngay")
+    if a and b:
+        try:
+            da, db = dt.date.fromisoformat(a), dt.date.fromisoformat(b); d = (db - da).days
+            if d < 0 or d > 45:
+                conf = {"3": "58", "5": "368", "8": "5630", "6": "58", "0": "86", "1": "7", "7": "1", "9": "48", "4": "9", "2": "7"}   # chữ số hay bị đọc nhầm
+                digs = list(a); sug = set()
+                for i, ch in enumerate(digs):
+                    for alt in conf.get(ch, ""):
+                        t = digs.copy(); t[i] = alt
+                        try:
+                            dd = (db - dt.date.fromisoformat("".join(t))).days
+                            if 0 <= dd <= 45: sug.add("".join(t))
+                        except ValueError:
+                            pass
+                hint = f"; gợi ý có thể là {sorted(sug)[0]}" if len(sug) == 1 else ""
+                w.append(f"ngày thông qua {a} và ngày công bố {b} cách nhau {d} ngày (bất thường) — OCR có thể đọc sai chữ số{hint}")
+        except ValueError:
+            w.append("ngày thông qua/công bố không hợp lệ — OCR có thể đọc sai chữ số")
+    return w
 
 
 _NEWPARA = re.compile(r"^(\[\d+\]|[-–•*]\s|\d+[.)]\s|[ivx]+[.)]\s|dieu \d|khoan \d|diem [a-z]\b|tinh huong|giai phap|vi tri noi dung|khai quat noi dung|"
@@ -465,6 +638,7 @@ def fetch_pdf(session, candidates: list[str], referer: str, cache_dir, delay=(1.
 #   ANLE_HEADFUL=1  → hiện cửa sổ trình duyệt (để gỡ lỗi)
 BROWSER_MODE = os.environ.get("ANLE_BROWSER", "auto").lower()
 _PREFER_BROWSER = False
+_DIRECT_OK = True
 _PW_READY = False
 _PDFISH = re.compile(r"\.pdf(\?|$)|/content/conn/|[?&]download|getfile|showproperty|nodeid=|/ucm", re.I)
 
@@ -631,6 +805,7 @@ def _browser_worker(url: str, out_path: str, debug_path: str, wait_s: float = 30
                     dbg["tried"].append({"url": u[:300], "error": repr(e)[:120]})
             try:
                 Path(debug_path).with_suffix(".html").write_text(page.content(), encoding="utf-8")
+                dbg["page_text"] = (page.inner_text("body") or "")[:20000]
             except Exception:
                 pass
         finally:
@@ -686,9 +861,17 @@ def parse_anle_page(html: str, url: str, session=None, cache_dir=None, delay=(1.
         return rec, warns + ["trang không có văn bản án lệ trong HTML (cần session + cache_dir để thử PDF)"]
     global _PREFER_BROWSER
     data = pdf_url = None; req_err = None
-    if "AdfLoopbackUtils" in html:        # Oracle ADF: HTML tĩnh chỉ là stub JS đặt cookie rồi chuyển hướng → requests vô dụng
+    global _DIRECT_OK
+    if "AdfLoopbackUtils" in html:        # Oracle ADF: HTML tĩnh chỉ là stub JS đặt cookie rồi chuyển hướng → requests không thấy khung viewer
         _PREFER_BROWSER = True
-    if BROWSER_MODE != "only" and not _PREFER_BROWSER:
+        dd = DDOC_RE.search(url)
+        if dd and _DIRECT_OK and BROWSER_MODE != "only" and session is not None and cache_dir is not None:
+            direct = f"{PORTAL}/webcenter/ShowProperty?nodeId=/UCMServer/{dd.group(1)}//idcPrimaryFile&revision=latestreleased&rid=1"   # URL PDF thật (từ log debug)
+            try:
+                data, pdf_url = fetch_pdf(session, [direct], url, cache_dir, delay=delay)
+            except PdfNotFound:
+                _DIRECT_OK = False                                            # site cần phiên trình duyệt → dùng trình duyệt cho mọi trang
+    if data is None and BROWSER_MODE != "only" and not _PREFER_BROWSER:
         cands = find_pdf_candidates(html, url)
         try:
             data, pdf_url = fetch_pdf(session, cands, url, cache_dir, delay=delay)
@@ -705,7 +888,8 @@ def parse_anle_page(html: str, url: str, session=None, cache_dir=None, delay=(1.
             time.sleep(random.uniform(*delay))
         except PdfNotFound as e:
             raise PdfNotFound((req_err + " | " if req_err else "") + str(e))
-    pages = pdf_pages_text(data)
+    pinfo: dict = {}
+    pages = pdf_pages_text(data, cache_dir=cache_dir, info=pinfo)
     lines = pages_to_lines(pages)
     rec2, w2 = parse_anle_lines(lines, url, hint=html_hint(html))
     if rec2 is None:
@@ -714,6 +898,10 @@ def parse_anle_page(html: str, url: str, session=None, cache_dir=None, delay=(1.
     rec2["source"] = {"site": re.sub(r"^https?://([^/]+).*$", r"\1", url or "") or "unknown", "url": url,
                       "ddocname": mm.group(1) if mm else None, "fetched_at": now_iso(), "html_sha1": sha1(html),
                       "pdf_url": pdf_url, "pdf_bytes": len(data), "pdf_pages": len(pages), "text_origin": "pdf"}
+    if pinfo.get("origin") in ("ocr", "mixed"):
+        rec2["source"]["text_origin"] = pinfo["origin"]; rec2["source"]["ocr"] = {k: v for k, v in pinfo.items() if k != "origin"}
+        w2 = list(w2) + [f"văn bản từ OCR (độ tin cậy TB {pinfo['mean_conf']}%, {pinfo['low_conf_pct']}% từ dưới 60%) — KHÔNG phải nguyên văn tuyệt đối: "
+                         "soát tay dấu thanh, chữ số, ngày tháng trước khi dùng"] + ocr_sanity(rec2)
     rec2["parse_warnings"] = w2
     return rec2, w2
 
