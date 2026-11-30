@@ -92,6 +92,10 @@ def raw_to_precedent(raw: dict) -> tuple[dict | None, list[str]]:
         "curation": {"status": "draft_unreviewed", "by": "rule_based_pipeline", "date": today_iso(),
                      "note": CUR_NOTE.format(src=host or "nguồn không rõ")},
     }
+    if src.get("text_origin") in ("ocr", "mixed"):       # PDF scan → OCR: không phải nguyên văn tuyệt đối
+        o = src.get("ocr") or {}
+        rec["curation"]["note"] += (f" LƯU Ý: văn bản lấy từ OCR (Tesseract, độ tin cậy TB {o.get('mean_conf')}%) nên có thể sai dấu thanh/chữ số; "
+                                    "cần đối chiếu với bản gốc trước khi coi là nguyên văn.")
     if raw.get("ngay_hieu_luc") is None:
         rec["ngay_hieu_luc_note"] = "Chưa xác định được từ trang công bố; lấy từ quyết định công bố trước khi dùng cho lọc theo thời gian."
     return rec, issues + list(raw.get("parse_warnings", []))
