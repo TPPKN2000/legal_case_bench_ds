@@ -99,7 +99,7 @@ def text_to_lines(text: str) -> list[str]:
 
 
 # ------------------------------------------------------------------ parser
-_H = re.compile(r"^\s*an le so\s*(\d{1,3})\s*/\s*(\d{4})\s*/\s*al\b\s*[:\-–]?\s*")
+_H = re.compile(r"^\s*(?:an le (?:so )?)?(\d{1,3})\s*/\s*(\d{4})\s*/\s*al\d{0,2}(?![a-z0-9])\s*[:\-–*†‡]?\s*")   # chịu được "AL1", "AL*", dòng chỉ có "82/2025/AL"
 _SRC = re.compile(r"(?P<loai>quyet dinh giam doc tham|quyet dinh tai tham|ban an phuc tham|ban an so tham|ban an|quyet dinh)\b.{0,80}?"
                   r"\bso\s*(?P<so>[^\s,;]+)\s*,?\s*(?:ngay\s*)?(?P<date>\d{1,2}\s*[/\-.]\s*\d{1,2}\s*[/\-.]\s*\d{4}|\d{1,2}\s*thang\s*\d{1,2}\s*nam\s*\d{4})\s*,?\s*"
                   r"(?:cua|do)\s+(?P<co>.+?)\s+(?:ve|trong)\s+(?P<ve>.+)$", re.S)
@@ -144,7 +144,8 @@ def parse_anle_lines(lines: list[str], url: str | None = None, hint: tuple | Non
     if h is None:
         return None, ["không tìm thấy dòng tiêu đề 'Án lệ số NN/YYYY/AL'"]
     m = _H.match(F[h]); num, year = int(m.group(1)), int(m.group(2))
-    title = lines[h][m.end():].strip(" -–:*†‡") or ""
+    title = lines[h][m.end():].strip(" -–:*†‡¹²³⁰⁴⁵⁶⁷⁸⁹") or ""
+    if not re.search(r"[^\W\d_]", title): title = ""        # chỉ còn số/ký hiệu chú thích → lấy tên ở dòng sau
     if not title and h + 1 < len(lines) and FF[h + 1].startswith("ve "):
         title = lines[h + 1].strip()
     elif title and fold(title).startswith("ve ") is False and h + 1 < len(lines) and FF[h + 1].startswith("ve "):
@@ -163,7 +164,7 @@ def parse_anle_lines(lines: list[str], url: str | None = None, hint: tuple | Non
         elif f.startswith("vi tri noi dung an le") and "vitri" not in seen_keys: key = "vitri"
         elif (f.startswith("khai quat noi dung an le") or f.startswith("khai quat noi dung cua an le")) and "khaiquat" not in seen_keys: key = "khaiquat"
         elif f.startswith("noi dung an le") and "ndal" not in seen_keys: key = "ndal"
-        elif f.startswith("quy dinh cua phap luat lien quan") and "quydinh" not in seen_keys: key = "quydinh"
+        elif (f.startswith("quy dinh cua phap luat lien quan") or (f.startswith(("quy dinh", "cac quy dinh")) and "phap luat" in f and "lien quan" in f)) and "quydinh" not in seen_keys: key = "quydinh"
         elif f.startswith("tu khoa") and "tukhoa" not in seen_keys: key = "tukhoa"
         elif _is_head(f, {"noi dung vu an", "noi dung vu viec"}) and "ndva" not in seen_keys: key = "ndva"; nd_start = i
         elif _is_head(f, {"nhan dinh cua toa an", "nhan dinh cua toa"}) and "nhandinh" not in seen_keys: key = "nhandinh"
@@ -267,7 +268,7 @@ def parse_anle_lines(lines: list[str], url: str | None = None, hint: tuple | Non
     qd, _, _ = block("quydinh"); refs = []
     for ln in qd or []:
         s = re.sub(r"^[-–•*_\s]+", "", ln).strip()
-        if len(s) < 6 or not re.search(r"[^\W\d_]{3}", s) or fold(s).startswith(("an le nay do", "an le nay duoc")): continue   # rác OCR / chú thích cuối trang
+        if len(s) < 6 or not re.search(r"[^\W\d_]{3}", s) or "an le nay do" in fold(s)[:20] or "an le nay duoc" in fold(s)[:22]: continue   # rác OCR / chú thích cuối trang
         if not s: continue
         if refs and not re.search(r"[.;:]$", refs[-1]) and s[:1].islower():
             refs[-1] += " " + s
@@ -536,6 +537,18 @@ _NEWPARA = re.compile(r"^(\[\d+\]|[-–•*]\s|\d+[.)]\s|[ivx]+[.)]\s|dieu \d|kh
                       r"quy dinh cua phap luat|tu khoa|nguon an le|noi dung vu an|nhan dinh cua toa|quyet dinh\b|duoc hoi dong tham phan|doan \d)")
 
 
+def _drop_footnotes(ls: list[str]) -> list[str]:
+    """Bỏ chú thích cuối trang của án lệ ("1 Án lệ này do Vụ ... đề xuất.") kể cả dòng nối tiếp ngắn bắt đầu bằng chữ thường."""
+    out, i = [], 0
+    while i < len(ls):
+        if re.match(r"^[\d*†‡¹²³\s]{0,4}an le nay (?:do|duoc)\b", fold(ls[i])):
+            i += 1
+            while i < len(ls) and ls[i][:1].islower() and len(ls[i]) < 90: i += 1
+            continue
+        out.append(ls[i]); i += 1
+    return out
+
+
 def pages_to_lines(pages: list[str]) -> list[str]:
     """Văn bản PDF (xuống dòng theo khổ giấy) → các dòng = đoạn văn: bỏ số trang/đầu cuối trang lặp, nối dòng bị ngắt giữa câu."""
     per_page = []
@@ -546,7 +559,7 @@ def pages_to_lines(pages: list[str]) -> list[str]:
             s = re.sub(r"[ \t]+", " ", s).strip()
             if s and not re.fullmatch(r"[-–]?\s*\d{1,3}\s*[-–]?|(?i:trang)\s*\d+\s*(?:/|(?i:trên))\s*\d+", s):
                 ls.append(s)
-        per_page.append(ls)
+        per_page.append(_drop_footnotes(ls))
     if len(per_page) >= 3:      # đầu/cuối trang lặp lại
         from collections import Counter
         cnt = Counter(fold(l) for ls in per_page for l in set(ls))
@@ -561,6 +574,7 @@ def pages_to_lines(pages: list[str]) -> list[str]:
             out.append(ln); continue
         prev = out[-1]
         is_new = (bool(_NEWPARA.match(fold(ln))) or len(prev) < 0.72 * lmax or prev.endswith(":")
+                  or (prev.endswith((".", ";", "?", "!", "”", "\"")) and ln[:1] and (ln[0].isupper() or ln[0].isdigit()))
                   or (prev.isupper() and len(prev) < 90) or (ln.isupper() and len(ln) < 90))
         if is_new: out.append(ln)
         else: out[-1] = prev + " " + ln
@@ -572,6 +586,22 @@ def html_hint(html: str) -> tuple | None:
     ls = html_to_lines(html)
     for i, l in enumerate(ls):
         m = re.fullmatch(r"(\d{1,3})\s*/\s*(\d{4})\s*/\s*AL", l.strip(), re.I)
+        if m:
+            t = ls[i + 1] if i + 1 < len(ls) and fold(ls[i + 1]).startswith("ve ") else ""
+            return int(m.group(1)), int(m.group(2)), t
+    return None
+
+
+def _debug_hint(cache_dir, url) -> tuple | None:
+    """Gợi ý (số, năm, tên) từ text của trang mà trình duyệt đã render (debug_browser_<TAND>.json → page_text)."""
+    try:
+        dd = DDOC_RE.search(url or ""); tag = dd.group(1) if dd else sha1(url)[:10]
+        j = json.loads((Path(cache_dir) / f"debug_browser_{tag}.json").read_text(encoding="utf-8"))
+        ls = [l.strip() for l in (j.get("page_text") or "").splitlines() if l.strip()]
+    except Exception:
+        return None
+    for i, l in enumerate(ls):
+        m = re.fullmatch(r"(\d{1,3})\s*/\s*(\d{4})\s*/\s*AL", l, re.I)
         if m:
             t = ls[i + 1] if i + 1 < len(ls) and fold(ls[i + 1]).startswith("ve ") else ""
             return int(m.group(1)), int(m.group(2)), t
@@ -891,9 +921,13 @@ def parse_anle_page(html: str, url: str, session=None, cache_dir=None, delay=(1.
     pinfo: dict = {}
     pages = pdf_pages_text(data, cache_dir=cache_dir, info=pinfo)
     lines = pages_to_lines(pages)
-    rec2, w2 = parse_anle_lines(lines, url, hint=html_hint(html))
+    rec2, w2 = parse_anle_lines(lines, url, hint=html_hint(html) or _debug_hint(cache_dir, url))
     if rec2 is None:
-        raise ValueError("PDF đã tải nhưng không nhận ra cấu trúc án lệ: " + "; ".join(w2) + f" | 5 dòng đầu: {lines[:5]}")
+        dd = DDOC_RE.search(url or ""); tag = dd.group(1) if dd else sha1(url)[:10]
+        dump = Path(ensure_dir(cache_dir)).resolve() / f"failed_text_{tag}.txt"
+        try: atomic_write_text(dump, "\n".join(lines))
+        except Exception: pass
+        raise ValueError("PDF đã tải nhưng không nhận ra cấu trúc án lệ: " + "; ".join(w2) + f" | toàn bộ văn bản đã lưu: {dump} | 5 dòng đầu: {lines[:5]}")
     mm = DDOC_RE.search(url or "")
     rec2["source"] = {"site": re.sub(r"^https?://([^/]+).*$", r"\1", url or "") or "unknown", "url": url,
                       "ddocname": mm.group(1) if mm else None, "fetched_at": now_iso(), "html_sha1": sha1(html),
@@ -973,7 +1007,9 @@ def crawl(urls: list[str], out_jsonl, cache_dir, session=None, delay=(2.0, 4.0),
             log(f"  [{k}/{len(todo)}] {rec['precedent_id']} ok" + (f" | cảnh báo: {len(warns)}" if warns else ""))
             if progress: progress.update(stage, done=len(done_ids), total=len(urls))
         except Exception as e:
-            consec += 1; errs.append({"url": u, "error": repr(e)[:300]})
+            soft = isinstance(e, ValueError)          # lỗi cấu trúc văn bản (không phải lỗi mạng/trình duyệt) → bỏ qua án lệ này, chạy tiếp
+            if not soft: consec += 1
+            errs.append({"url": u, "error": repr(e)[:300]})
             log(f"  [{k}/{len(todo)}] LỖI {u}: {e!r}"[:3000])
             try:
                 append_jsonl(Path(cache_dir) / "crawl_errors.jsonl", [{"url": u, "error": repr(e)[:6000], "t": now_iso()}])
