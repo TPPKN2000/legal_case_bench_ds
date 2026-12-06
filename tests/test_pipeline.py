@@ -2,7 +2,7 @@
 import csv, io, json, shutil, tempfile, unittest, zipfile
 from pathlib import Path
 
-from anlebench import anle_crawl, anle_merge, judgment_ingest, citations, pipeline, validate_outputs
+from anlebench import anle_json, judgment_ingest, citations, pipeline, validate_outputs
 from anlebench.common import read_jsonl, write_jsonl, append_jsonl, repair_jsonl
 from anlebench.progress import Progress
 from anlebench.vnlegal import fix_vn_text, parse_date_vn, build_prov_id
@@ -55,19 +55,6 @@ def build_zip(path):
 
 
 class T(unittest.TestCase):
-    def test_parser_and_merge_keep_curated(self):
-        rec, w = anle_crawl.parse_anle_lines(anle_crawl.text_to_lines((FIX / "anle_53_2022.txt").read_text(encoding="utf-8")))
-        self.assertEqual(rec["precedent_id"], "AL-53/2022"); self.assertEqual(rec["vi_tri_noi_dung"]["doan"], [2, 3, 4, 8, 9, 10, 11])
-        self.assertEqual(w, []); self.assertEqual(rec["source_judgment"]["so_hieu"], "04/2021/HNGĐ-GĐT")
-        rec["source"] = {"url": "https://anle.toaan.gov.vn/webcenter/portal/anle/chitietanle?dDocName=TAND014298"}
-        new, _ = anle_merge.raw_to_precedent(rec)
-        old = next(read_jsonl(REPO / "samples" / "precedents.jsonl"))
-        merged, rep = anle_merge.merge_with_existing(new, old)
-        self.assertEqual(merged["text_mode"], "verbatim")
-        self.assertEqual(merged["holdings"][0]["key_facts"], old["holdings"][0]["key_facts"])          # nhãn đã duyệt được giữ
-        self.assertEqual(merged["text_sections"]["nhan_dinh"][10]["stance"], "rejected_quoted")
-        self.assertIn("Chấp nhận kháng nghị", merged["text_sections"]["quyet_dinh"])                   # đã là nguyên văn
-
     def test_law_refs_match_sample_prov_ids(self):
         cases = {"Điểm c khoản 2 Điều 5 Luật Hôn nhân và gia đình năm 2014": "52/2014/QH13#d5.k2.c",
                  "Điểm a khoản 3 Nghị quyết số 35/2000/NQ-QH10 ngày 09/6/2000": "35/2000/NQ-QH10#k3.a",
@@ -92,23 +79,21 @@ class T(unittest.TestCase):
     def test_end_to_end_with_resume(self):
         root = Path(tempfile.mkdtemp()); P = pipeline.make_paths(root); prog = Progress(P.progress)
         build_zip(P.inputs / "anle_judgments.zip")
-        # dữ liệu án lệ giả: nhập từ inputs/anle_raw.jsonl (mô phỏng crawl cục bộ)
-        rec, _ = anle_crawl.parse_anle_lines(anle_crawl.text_to_lines((FIX / "anle_53_2022.txt").read_text(encoding="utf-8")))
-        rec["source"] = {"url": "https://anle.toaan.gov.vn/x?dDocName=TAND1"}; rec["parse_warnings"] = []
-        write_jsonl(P.inputs / "anle_raw.jsonl", [rec])
-        old = anle_crawl.EXPECTED_COUNT; anle_crawl.EXPECTED_COUNT = 1
-        try:
-            pipeline.stage_anle_crawl(P, prog, log=lambda *a: None)
-        finally:
-            anle_crawl.EXPECTED_COUNT = old
+        # án lệ thô NN_YYYY.json (zip đặt CÙNG thư mục inputs/ với zip bản án): 1_2016 là file thật, 8_2016 là bản sao đổi id
+        base = json.loads((FIX / "1_2016.json").read_text(encoding="utf-8"))
+        r8 = json.loads(json.dumps(base)); r8[0]["id"] = "08/2016/AL"
+        with zipfile.ZipFile(P.inputs / "anle_json.zip", "w") as z:
+            z.writestr("an_le/1_2016.json", json.dumps(base, ensure_ascii=False)); z.writestr("an_le/8_2016.json", json.dumps(r8, ensure_ascii=False))
         pipeline.stage_schemas(REPO, P, prog, log=lambda *a: None)
-        rep = pipeline.stage_anle_dataset(P, prog, repo_dir=REPO, log=lambda *a: None); self.assertEqual(rep["n_precedents"], 1)
-        pipeline.stage_judgments_unzip(P, prog, log=lambda *a: None)
+        rep = pipeline.stage_anle_json(P, prog, repo_dir=REPO, log=lambda *a: None)
+        self.assertEqual(rep["n_precedents"], 2); self.assertEqual(rep["n_incomplete"], 0); self.assertEqual(rep["n_raw_schema_errors"], 0)
+        self.assertEqual(prog.status("anle_json"), "done"); self.assertFalse(rep["coverage"]["ok"])           # mới 2/90
+        pipeline.stage_judgments_unzip(P, prog, log=lambda *a: None)        # tìm đúng zip bản án, không nhầm zip án lệ
         self.assertFalse((P.extracted / "judgments.jsonl").stat().st_size == 0)
         self.assertFalse(list(P.extracted.glob("*.pdf")))                                              # không giải nén PDF
         # lượt 1: chỉ xử lý 2 bản ghi (mô phỏng phiên bị ngắt)
         r1 = pipeline.stage_judgments_process(P, prog, batch=1, limit=2, log=lambda *a: None)
-        self.assertEqual(prog.status("judgments_process"), "paused"); n1 = r1["report"]["n_judgments"]
+        self.assertEqual(prog.status("judgments_process"), "paused")
         # lượt 2: chạy tiếp → không xử lý lại
         r2 = pipeline.stage_judgments_process(P, prog, batch=2, log=lambda *a: None)
         self.assertEqual(prog.status("judgments_process"), "done")

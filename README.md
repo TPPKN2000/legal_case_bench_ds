@@ -11,6 +11,7 @@ Lưu ý
 - `ngay_hieu_luc` để null: chưa kiểm chứng.
 - Checklist ở pairs.jsonl là đề xuất, cần đối chiếu Điều 8 NQ 03/2015.
 
-## Pipeline xử lý án lệ & trích dẫn bản án (mới)
-Package `anlebench/`, notebook Colab `notebooks/legal_case_bench_pipeline.ipynb` và hướng dẫn trong [`docs/PIPELINE.md`](docs/PIPELINE.md).
-Sau `python build_schemas.py` chạy thêm `python -m anlebench.schemas_ext` (thêm schema `precedents_raw`, `judgment_texts`, trường `source` của `judgments`).
+## Pipeline nạp án lệ (NN_YYYY.json) & xử lý trích dẫn án lệ trong bản án (mới)
+Package `anlebench/`, notebook `notebooks/legal_case_bench_pipeline.ipynb` và hướng dẫn trong [`docs/PIPELINE.md`](docs/PIPELINE.md).
+Sau `python build_schemas.py` chạy thêm `python -m anlebench.schemas_ext` (thêm schema `anle_json`, `judgment_texts`, trường `source` của `judgments`, và nới các trường `precedents` mà dữ liệu thô không có).
+Những gì đã bỏ so với các bản trước (crawl án lệ, xử lý PDF/OCR): xem [`docs/CLEANUP.md`](docs/CLEANUP.md).

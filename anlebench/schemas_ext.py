@@ -1,11 +1,14 @@
-"""Bổ sung schema cho pipeline xử lý án lệ / bản án (chạy SAU build_schemas.py):
+"""Bổ sung / chỉnh schema cho pipeline án lệ + bản án (chạy SAU build_schemas.py):
 
     python build_schemas.py && python -m anlebench.schemas_ext
 
-- precedents_raw.schema.json : bản ghi nguyên văn crawl từ trang án lệ (staging, trước khi chuẩn hoá thành precedents)
+- anle_json.schema.json      : định dạng dữ liệu án lệ thô NN_YYYY.json (vd 1_2016.json) — để phát hiện file sai định dạng
 - judgment_texts.schema.json : text_clean của bản án — các `span` trong judgments tham chiếu vào chuỗi này
 - judgments.schema.json      : thêm thuộc tính tuỳ chọn `source` (truy vết về congbobanan: case_id, url, ngày đăng, trường listing)
-Idempotent: chạy nhiều lần cho cùng kết quả.
+- precedents.schema.json     : NỚI các trường mà dữ liệu thô NN_YYYY.json không có (xem docs/PIPELINE.md):
+      quyet_dinh_cong_bo.so_hieu và source_judgment.{ngay,loai,co_quan,ve_viec} thành tuỳ chọn; holdings[*].tinh_huong / giai_phap_phap_ly
+      thành tuỳ chọn + thêm holdings[*].abstract (khái quát nội dung nguyên văn khi không tách được); vi_tri_noi_dung.note.
+Idempotent: chạy nhiều lần cho cùng kết quả. Xoá schema cũ precedents_raw (thuộc hướng crawl/PDF đã bỏ).
 """
 from __future__ import annotations
 import json, sys
@@ -13,41 +16,27 @@ from pathlib import Path
 
 DRAFT = "https://json-schema.org/draft/2020-12/schema"
 ROOT = Path(__file__).resolve().parent.parent
-S_DATE = {"type": ["string", "null"], "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+S_DATE = {"type": ["string", "null"]}      # ngày ISO, nhưng dữ liệu thô có thể là dạng khác → adapter chuẩn hoá; ở đây chỉ kiểm kiểu
+S_INT_OR_STR = {"type": ["integer", "string", "null"]}
 
-RAW = {
-    "$schema": DRAFT, "$id": "urn:an-le-bench:precedents_raw", "title": "precedents_raw", "type": "object",
-    "description": "Án lệ nguyên văn crawl từ anle.toaan.gov.vn (hoặc bản sao); nguồn để thay các trường diễn đạt lại bằng nguyên văn",
-    "required": ["precedent_id", "so_hieu", "num", "year", "ten", "nhan_dinh", "quyet_dinh", "source", "parse_warnings"],
-    "additionalProperties": False,
+ANLE_JSON = {
+    "$schema": DRAFT, "$id": "urn:an-le-bench:anle_json", "title": "anle_json", "type": "object",
+    "description": "Một án lệ đã xử lý thô, file NN_YYYY.json (mỗi file là mảng JSON, thường 1 phần tử). Khoá lạ được chấp nhận nhưng được báo cáo.",
+    "required": ["id", "content"], "additionalProperties": True,
     "properties": {
-        "precedent_id": {"type": "string", "pattern": r"^AL-\d{2,3}/\d{4}$"},
-        "so_hieu": {"type": "string", "pattern": r"^\d{2,3}/\d{4}/AL$"},
-        "num": {"type": "integer", "minimum": 1}, "year": {"type": "integer"},
-        "ten": {"type": "string"}, "ngay_thong_qua": S_DATE, "ngay_hieu_luc": S_DATE,
-        "quyet_dinh_cong_bo": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["so_hieu", "ngay"], "additionalProperties": False,
-                                                          "properties": {"so_hieu": {"type": "string"}, "ngay": {"type": "string"}}}]},
-        "source_judgment": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["so_hieu", "loai", "co_quan", "ve_viec"], "additionalProperties": False,
-                                                       "properties": {"so_hieu": {"type": "string"}, "ngay": S_DATE,
-                                                                      "loai": {"type": "string", "enum": ["giam_doc_tham", "tai_tham", "phuc_tham", "so_tham", "khac"]},
-                                                                      "co_quan": {"type": "string"}, "ve_viec": {"type": "string"}}}]},
-        "vi_tri_noi_dung": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["phan", "doan"], "additionalProperties": False,
-                                                       "properties": {"phan": {"type": "string", "enum": ["nhan_dinh_cua_toa_an", "noi_dung_vu_an", "khac"]},
-                                                                      "doan": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1}}}]},
-        "holdings_raw": {"type": "array", "items": {"type": "object", "required": ["idx"], "additionalProperties": False,
-                                                    "properties": {"idx": {"type": "integer", "minimum": 1}, "tinh_huong": {"type": "string"},
-                                                                   "giai_phap_phap_ly": {"type": "string"}}}},
-        "quy_dinh_lien_quan": {"type": "array", "items": {"type": "string"}},
+        "id": {"type": "string", "pattern": r"^\d{1,3}/\d{4}/AL$", "description": "vd 01/2016/AL"},
+        "adoption_date": S_DATE, "publication_date": S_DATE,
+        "precedent_source": {"type": ["string", "null"], "description": "số hiệu bản án/quyết định nguồn, vd 04/2014/HS-GĐT"},
+        "abstract": {"type": ["string", "null"]},
+        "law_citation": {"type": "array", "items": {"type": "object", "required": ["name"], "additionalProperties": True,
+                         "properties": {"type": {"type": ["string", "null"]}, "name": {"type": "string"}, "year": S_INT_OR_STR,
+                                        "article": S_INT_OR_STR, "clause": S_INT_OR_STR, "point": {"type": ["string", "null"]}}}},
         "keywords": {"type": "array", "items": {"type": "string"}},
-        "noi_dung_an_le": {"type": ["string", "null"]},
-        "noi_dung_vu_an": {"type": "string"},
-        "nhan_dinh": {"type": "array", "items": {"type": "object", "required": ["no", "text"], "additionalProperties": False,
-                                                 "properties": {"no": {"type": "integer", "minimum": 1}, "text": {"type": "string"}}}},
-        "quyet_dinh": {"type": "string"},
-        "source": {"type": "object", "required": ["url"], "additionalProperties": True,
-                   "properties": {"site": {"type": "string"}, "url": {"type": ["string", "null"]}, "ddocname": {"type": ["string", "null"]},
-                                  "fetched_at": {"type": "string"}, "html_sha1": {"type": "string"}}},
-        "parse_warnings": {"type": "array", "items": {"type": "string"}},
+        "content": {"type": "object", "additionalProperties": True,
+                    "properties": {"case_content": {"type": ["string", "null"]},
+                                   "decision": {"type": "array", "items": {"type": "object", "required": ["content"],
+                                                "properties": {"idx": {"type": ["integer", "null"]}, "content": {"type": "string"}}}},
+                                   "precedent_content": {"type": ["string", "null"]}}},
     },
 }
 
@@ -69,11 +58,24 @@ SOURCE_PROP = {
 }
 
 
+def _patch_precedents(path: Path) -> bool:
+    s = json.loads(path.read_text(encoding="utf-8")); pr = s["properties"]
+    pr["quyet_dinh_cong_bo"]["required"] = ["ngay"]
+    pr["source_judgment"]["required"] = ["so_hieu"]
+    h = pr["holdings"]["items"]
+    h["required"] = [r for r in h["required"] if r not in ("tinh_huong", "giai_phap_phap_ly")]
+    h["properties"]["abstract"] = {"type": "string", "description": "khái quát nội dung án lệ nguyên văn khi dữ liệu không tách được tình huống / giải pháp"}
+    pr["vi_tri_noi_dung"]["properties"]["note"] = {"type": "string"}
+    path.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8"); return True
+
+
 def apply(schemas_dir=None) -> list[str]:
     d = Path(schemas_dir) if schemas_dir else ROOT / "schemas"
     d.mkdir(parents=True, exist_ok=True); done = []
-    for name, sch in (("precedents_raw", RAW), ("judgment_texts", TEXTS)):
+    for name, sch in (("anle_json", ANLE_JSON), ("judgment_texts", TEXTS)):
         (d / f"{name}.schema.json").write_text(json.dumps(sch, ensure_ascii=False, indent=2), encoding="utf-8"); done.append(name)
+    old = d / "precedents_raw.schema.json"
+    if old.exists(): old.unlink(); done.append("(đã xoá precedents_raw cũ)")
     jp = d / "judgments.schema.json"
     if jp.exists():
         j = json.loads(jp.read_text(encoding="utf-8"))
@@ -81,6 +83,9 @@ def apply(schemas_dir=None) -> list[str]:
         jp.write_text(json.dumps(j, ensure_ascii=False, indent=2), encoding="utf-8"); done.append("judgments(+source)")
     else:
         print("[WARN] chưa có judgments.schema.json — chạy build_schemas.py trước", file=sys.stderr)
+    pp = d / "precedents.schema.json"
+    if pp.exists(): _patch_precedents(pp); done.append("precedents(nới trường thiếu trong dữ liệu thô)")
+    else: print("[WARN] chưa có precedents.schema.json — chạy build_schemas.py trước", file=sys.stderr)
     return done
 
 

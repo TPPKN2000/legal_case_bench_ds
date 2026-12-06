@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:an-le-bench:anle_json",
+  "title": "anle_json",
+  "type": "object",
+  "description": "Một án lệ đã xử lý thô, file NN_YYYY.json (mỗi file là mảng JSON, thường 1 phần tử). Khoá lạ được chấp nhận nhưng được báo cáo.",
+  "required": [
+    "id",
+    "content"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^\\d{1,3}/\\d{4}/AL$",
+      "description": "vd 01/2016/AL"
+    },
+    "adoption_date": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "publication_date": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "precedent_source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "số hiệu bản án/quyết định nguồn, vd 04/2014/HS-GĐT"
+    },
+    "abstract": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "law_citation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "article": {
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "clause": {
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "point": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "keywords": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "case_content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "content"
+            ],
+            "properties": {
+              "idx": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "content": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "precedent_content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

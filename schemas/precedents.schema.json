@@ -41,7 +41,6 @@
         }
       },
       "required": [
-        "so_hieu",
         "ngay"
       ],
       "additionalProperties": false
@@ -79,11 +78,7 @@
         }
       },
       "required": [
-        "so_hieu",
-        "ngay",
-        "loai",
-        "co_quan",
-        "ve_viec"
+        "so_hieu"
       ],
       "additionalProperties": false
     },
@@ -106,6 +101,9 @@
           },
           "minItems": 1,
           "uniqueItems": true
+        },
+        "note": {
+          "type": "string"
         }
       },
       "required": [
@@ -187,12 +185,14 @@
           },
           "curation": {
             "$ref": "#/$defs/curation"
+          },
+          "abstract": {
+            "type": "string",
+            "description": "khái quát nội dung án lệ nguyên văn khi dữ liệu không tách được tình huống / giải pháp"
           }
         },
         "required": [
           "id",
-          "tinh_huong",
-          "giai_phap_phap_ly",
           "key_facts",
           "curation"
         ],

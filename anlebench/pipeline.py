@@ -1,24 +1,23 @@
-"""Các GIAI ĐOẠN của pipeline (gọi từ notebook Colab hoặc CLI). Mọi dữ liệu nằm dưới DRIVE_ROOT; PROGRESS ghi tiến độ.
+"""Các GIAI ĐOẠN của pipeline (gọi từ notebook hoặc CLI). Mọi dữ liệu nằm dưới DRIVE_ROOT; PROGRESS ghi tiến độ.
 
     DRIVE_ROOT/
       PROGRESS                         # JSON tiến trình (đọc/ghi bởi anlebench.progress.Progress)
-      inputs/                          # bạn đặt vào: anle_judgments.zip [, anle_urls.txt, anle_raw.jsonl (crawl sẵn ở máy khác)]
-      work/anle_html_cache/            # HTML thô các trang án lệ (cache)
-      work/judgments_extracted/        # listing.csv + judgments.jsonl giải nén từ zip
-      outputs/precedents/              # precedents_raw.jsonl|.json, precedents.jsonl|.json, *_incomplete, *_report
+      inputs/                          # bạn đặt vào, CÙNG THƯ MỤC: zip bản án (anle_judgments.zip) + zip/thư mục án lệ NN_YYYY.json
+      work/judgments_extracted/        # listing.csv + judgments.jsonl giải nén từ zip bản án
+      outputs/precedents/              # anle_json_raw.jsonl, anle_json_report.json, precedents.jsonl|.json, precedents_incomplete.jsonl
       outputs/judgments/               # shards/, judgments.jsonl, judgment_texts.jsonl, citations_flat.csv, extraction_report.json
       outputs/validation_report.json
 """
 from __future__ import annotations
-import shutil
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .common import ensure_dir, read_jsonl, write_json, write_jsonl, repair_jsonl
+from .common import ensure_dir, read_jsonl, write_json, write_jsonl
 from .progress import Progress
-from . import anle_crawl, anle_merge, judgment_ingest, validate_outputs, schemas_ext
+from . import anle_json, judgment_ingest, validate_outputs, schemas_ext
 
-STAGES = ["setup", "schemas", "anle_crawl", "anle_dataset", "judgments_unzip", "judgments_process", "validate"]
+STAGES = ["setup", "schemas", "anle_json", "judgments_unzip", "judgments_process", "validate"]
 
 
 @dataclass
@@ -29,23 +28,19 @@ class Paths:
     @property
     def inputs(self): return ensure_dir(self.root / "inputs")
     @property
-    def html_cache(self): return ensure_dir(self.root / "work" / "anle_html_cache")
-    @property
     def extracted(self): return ensure_dir(self.root / "work" / "judgments_extracted")
     @property
     def prec_dir(self): return ensure_dir(self.root / "outputs" / "precedents")
     @property
     def judg_dir(self): return ensure_dir(self.root / "outputs" / "judgments")
     @property
-    def raw(self): return self.prec_dir / "precedents_raw.jsonl"
+    def raw(self): return self.prec_dir / "anle_json_raw.jsonl"
     @property
     def precedents(self): return self.prec_dir / "precedents.jsonl"
-    @property
-    def seed(self): return self.prec_dir / "precedents_seed.jsonl"
 
 
 def make_paths(drive_root) -> Paths:
-    p = Paths(Path(drive_root)); [getattr(p, a) for a in ("inputs", "html_cache", "extracted", "prec_dir", "judg_dir")]
+    p = Paths(Path(drive_root)); [getattr(p, a) for a in ("inputs", "extracted", "prec_dir", "judg_dir")]
     return p
 
 
@@ -59,66 +54,34 @@ def stage_schemas(repo_dir, P: Paths, prog: Progress, log=print):
     prog.done("schemas", built=done); log("schemas OK:", done)
 
 
-# ---------------------------------------------------------------- crawl án lệ
-def check_anle_reachable(session, timeout=20):
-    import requests
+# ---------------------------------------------------------------- án lệ (NN_YYYY.json)
+def stage_anle_json(P: Paths, prog: Progress, repo_dir=None, source=None, log=print) -> dict:
+    """Đọc các file NN_YYYY.json (zip / thư mục trong inputs/) → anle_json_raw.jsonl + precedents.jsonl (+ báo cáo, danh sách thiếu)."""
+    stage = "anle_json"; prog.start(stage)
     try:
-        r = session.get(anle_crawl.PORTAL, timeout=timeout)
-        return (r.status_code < 500), f"HTTP {r.status_code}"
-    except requests.RequestException as e:
-        return False, repr(e)[:200]
-
-
-def stage_anle_crawl(P: Paths, prog: Progress, discover=True, time_budget_s=None, require=True, log=print) -> dict:
-    stage = "anle_crawl"
-    # 1) bản crawl sẵn từ máy khác (vd chạy cục bộ ở Việt Nam) → nhập vào
-    imported = P.inputs / "anle_raw.jsonl"
-    if imported.exists() and not P.raw.exists():
-        shutil.copy(imported, P.raw); log(f"[anle] nhập {imported.name} → {P.raw}")
-    cov = anle_crawl.coverage_report(read_jsonl(P.raw))
-    if cov["ok"]:
-        prog.done(stage, done=cov["n_records"], total=anle_crawl.EXPECTED_COUNT, n_missing=len(cov["missing_numbers"]))
-        log(f"[anle] đã đủ {cov['n_records']}/{cov['expected']} án lệ — bỏ qua crawl"); return {"skipped": True, "coverage": cov}
-    # 2) danh sách URL
-    session = anle_crawl.make_session(); urls = []
-    uf = P.inputs / "anle_urls.txt"
-    if uf.exists(): urls += anle_crawl.load_url_file(uf)
-    ok, msg = check_anle_reachable(session)
-    if not ok:
-        prog.pause(stage, f"không truy cập được anle.toaan.gov.vn từ môi trường này ({msg})")
-        text = ("Không truy cập được anle.toaan.gov.vn (có thể site chặn IP ngoài Việt Nam, như congbobanan). Cách xử lý: chạy cục bộ ở máy có IP Việt Nam\n"
-                "    python -m anlebench.anle_crawl --discover --out anle_raw.jsonl   (hoặc --urls anle_urls.txt)\n"
-                f"rồi upload anle_raw.jsonl vào {P.inputs} và chạy lại bước này. Chi tiết: {msg}")
-        if require: raise RuntimeError(text)
-        log("[anle] CẢNH BÁO:", text); return {"blocked": True}
-    if discover and len(urls) < anle_crawl.EXPECTED_COUNT:
-        urls += anle_crawl.discover_urls(session, P.html_cache, log=log)
-    urls = list(dict.fromkeys(urls))
-    if not urls:
-        prog.pause(stage, "không có URL án lệ (khám phá tự động không ra kết quả)")
-        raise RuntimeError(f"Không có URL án lệ nào. Tạo file {uf} (mỗi dòng 1 URL chitietanle?dDocName=TAND... hoặc mã TANDxxxxxx) rồi chạy lại.")
-    res = anle_crawl.crawl(urls, P.raw, P.html_cache, session=session, progress=prog, stage=stage, time_budget_s=time_budget_s, log=log)
-    cov = res["coverage"]
-    if len(urls) < anle_crawl.EXPECTED_COUNT:
-        prog.update(stage, force=True, note=f"chỉ có {len(urls)} URL < {anle_crawl.EXPECTED_COUNT}; bổ sung anle_urls.txt")
-    log(f"[anle] {cov['n_records']}/{cov['expected']} án lệ; thiếu số: {cov['missing_numbers']}")
-    return res
-
-
-def stage_anle_dataset(P: Paths, prog: Progress, repo_dir=None, log=print) -> dict:
-    stage = "anle_dataset"; prog.start(stage)
-    raws = list(read_jsonl(P.raw))
-    if not raws:
-        prog.pause(stage, "chưa có precedents_raw.jsonl"); raise RuntimeError("Chưa có dữ liệu án lệ thô — chạy stage anle_crawl trước.")
-    if repo_dir and not P.seed.exists():       # bản mẫu đã soạn tay (diễn đạt lại) dùng làm nền để giữ nhãn đã duyệt
-        sp = Path(repo_dir) / "samples" / "precedents.jsonl"
-        if sp.exists(): shutil.copy(sp, P.seed)
-    write_json(P.prec_dir / "precedents_raw.json", raws, indent=1)
-    rep = anle_merge.build_precedents(P.raw, P.precedents, P.seed if P.seed.exists() else None,
-                                      P.prec_dir / "precedents_incomplete.jsonl", P.prec_dir / "precedents_verbatim_report.json")
+        src = anle_json.find_source(P.inputs, source)
+    except FileNotFoundError as e:
+        prog.pause(stage, str(e)[:300]); raise
+    items, load_errors = anle_json.load_records(src)
+    write_jsonl(P.raw, items)
+    raw_errors = []
+    sp = Path(repo_dir) / "schemas" / "anle_json.schema.json" if repo_dir else None
+    if sp and sp.exists():
+        from jsonschema import Draft202012Validator
+        v = Draft202012Validator(json.loads(sp.read_text(encoding="utf-8")))
+        for it in items:
+            for e in v.iter_errors(it["record"]):
+                raw_errors.append(f"{it['file']} /{'/'.join(map(str, e.absolute_path))}: {e.message[:140]}")
+    else:
+        log("[anle_json] (bỏ qua kiểm schema thô: chưa dựng schemas/anle_json.schema.json)")
+    rep = anle_json.build_precedents(items, P.precedents, P.prec_dir / "precedents_incomplete.jsonl", P.prec_dir / "anle_json_report.json")
+    rep.update(source={"kind": src["kind"], "path": str(src["path"])}, load_errors=load_errors, raw_schema_errors=raw_errors[:50], n_raw_schema_errors=len(raw_errors))
+    write_json(P.prec_dir / "anle_json_report.json", rep)
     write_json(P.prec_dir / "precedents.json", list(read_jsonl(P.precedents)), indent=1)
-    prog.done(stage, n_ok=rep["n_precedents"], errors=rep["n_incomplete"], n_missing=0)
-    log(f"[dataset] {rep['n_precedents']} án lệ chuẩn hoá ({rep['n_merged_with_existing']} gộp với bản đã soạn), {rep['n_incomplete']} thiếu trường bắt buộc")
+    bad = rep["n_incomplete"] + len(load_errors)
+    prog.done(stage, n_ok=rep["n_precedents"], errors=bad, n_missing=len(rep["coverage"]["missing_numbers"]), source=str(src["path"]))
+    log(f"[anle_json] nguồn {src['kind']}: {src['path']} → {rep['n_precedents']} án lệ ({rep['n_incomplete']} thiếu trường bắt buộc, "
+        f"{len(load_errors)} file lỗi, {rep['n_duplicates']} trùng id); bao phủ {rep['coverage']['n_precedents']}/{rep['coverage']['expected']}")
     return rep
 
 
@@ -128,7 +91,8 @@ def find_judgment_zip(P: Paths, explicit=None) -> Path:
     for c in cands:
         if c.exists():
             try:
-                if judgment_ingest.inspect_zip(c)["jsonl"] or judgment_ingest.inspect_zip(c)["n_full_text"]:
+                info = judgment_ingest.inspect_zip(c)
+                if info["jsonl"] or info["n_full_text"]:
                     return c
             except Exception:
                 continue
@@ -150,7 +114,7 @@ def stage_judgments_process(P: Paths, prog: Progress, batch=200, time_budget_s=N
     stage = "judgments_process"
     src = P.extracted / "judgments.jsonl"
     if not src.exists(): raise FileNotFoundError(f"{src} chưa có — chạy judgments_unzip trước")
-    n2y = judgment_ingest.load_num2year(P.precedents, P.raw)
+    n2y = judgment_ingest.load_num2year(P.precedents)
     log(f"[judgments] bảng số→năm án lệ: {len(n2y)} mục")
     res = judgment_ingest.process_all(read_jsonl(src), P.judg_dir, num2year=n2y, progress=prog, stage=stage, batch=batch,
                                       time_budget_s=time_budget_s, limit=limit, log=log)
@@ -162,7 +126,7 @@ def stage_judgments_process(P: Paths, prog: Progress, batch=200, time_budget_s=N
 
 def stage_validate(P: Paths, prog: Progress, repo_dir, log=print) -> dict:
     stage = "validate"; prog.start(stage)
-    rep = validate_outputs.validate_outputs({"precedents_raw": P.raw, "precedents": P.precedents, "judgments": P.judg_dir / "judgments.jsonl",
+    rep = validate_outputs.validate_outputs({"precedents": P.precedents, "judgments": P.judg_dir / "judgments.jsonl",
                                              "judgment_texts": P.judg_dir / "judgment_texts.jsonl"}, Path(repo_dir) / "schemas")
     write_json(P.root / "outputs" / "validation_report.json", rep)
     bad = {k: v.get("n_errors", 0) for k, v in rep["files"].items() if v.get("n_errors")}
