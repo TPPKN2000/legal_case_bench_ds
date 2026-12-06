@@ -201,6 +201,62 @@ class T(unittest.TestCase):
         self.assertEqual(h.generate(prompts), ["a", "b", "c", "d", "e"])         # đúng thứ tự dù sắp theo độ dài + tự giảm batch khi OOM
         self.assertIn(1, set(Model.calls) | {2}); self.assertTrue(max(Model.calls[-3:]) <= 2)
 
+    def test_ingest_does_not_clobber_legacy_metadata(self):
+        """Lỗi thực tế: HTML không đọc được trường → bản ghi mới rỗng không được ghi đè metadata của judgments.jsonl cũ."""
+        root = Path(tempfile.mkdtemp()); P = pipeline.make_paths(root); prog = Progress(P.progress); q = lambda *a: None
+        for cid in ("2001", "2002"):
+            d = P.inputs / "cases" / "details" / cid; d.mkdir(parents=True)
+            (d / "detail.html").write_text("<html><body><p>không có trường nào</p></body></html>", encoding="utf-8")
+            (d / "full_text.txt").write_text(txt(cid) + "\n" + "Nội dung bổ sung dài. " * 20, encoding="utf-8")
+        legacy = [{"case_id": c, "url": f"u{c}", "kind": "Bản án", "judgment_number": f"{c}/2017/HNGĐ-ST", "judgment_date": "22/09/2017", "court": "Tòa án nhân dân huyện A, tỉnh B",
+                   "fields": {"Cấp xét xử": "Sơ thẩm", "Loại vụ/việc": "Hôn nhân và gia đình"}, "full_text": ""} for c in ("2001", "2002")]
+        P.extracted.mkdir(parents=True, exist_ok=True)
+        (P.extracted / "judgments.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in legacy), encoding="utf-8")
+        pipeline.stage_judgments_ingest(P, prog, log=q)
+        self.assertTrue((P.extracted / "judgments.legacy.jsonl").exists())
+        recs = {r["case_id"]: r for r in read_jsonl(P.extracted / "judgments.jsonl")}
+        self.assertEqual(recs["2001"]["court"], "Tòa án nhân dân huyện A, tỉnh B"); self.assertEqual(recs["2001"]["fields"]["Cấp xét xử"], "Sơ thẩm"); self.assertTrue(recs["2001"]["full_text"].strip())
+        pipeline.stage_judgments_ingest(P, prog, log=q)                                       # chạy lại: vẫn không mất metadata
+        pipeline.stage_judgments_process(P, prog, log=q)
+        d = pipeline.diagnose(P); self.assertEqual(d["error_reasons"], []); self.assertEqual(d["empty_court"], 0)
+        # giả lập sự cố đã xảy ra: shard toàn lỗi → retry_judgment_errors xoá lỗi để xử lý lại
+        for f in (P.judg_dir / "shards").glob("part-*.jsonl"): f.write_text(json.dumps({"case_id": "2001", "error": "văn bản quá ngắn (0 ký tự)"}) + "\n", encoding="utf-8")
+        self.assertEqual(pipeline.diagnose(P)["error_reasons"][0][1], 1)
+        self.assertEqual(pipeline.retry_judgment_errors(P, prog, log=q), 1)
+        pipeline.stage_judgments_process(P, prog, log=q); self.assertEqual(pipeline.diagnose(P)["error_reasons"], [])
+
+    def test_user_scenario_short_fulltext_junk_html_rebuild(self):
+        """Dữ liệu thật: full_text.txt của crawler quá ngắn (chỉ PDF có nội dung), detail.html có menu rác 'Thẩm phán: Điều tra viên'."""
+        root = Path(tempfile.mkdtemp()); P = pipeline.make_paths(root); prog = Progress(P.progress); q = lambda *a: None
+        pipeline.stage_schemas(REPO, P, prog, log=q); build_precedents(P.inputs); pipeline.stage_anle_json(P, prog, repo_dir=REPO, log=q)
+        junk = "<dl><dt>Thẩm phán</dt><dd>Điều tra viên</dd><dt>Luật sư</dt><dd>Khác ...</dd></dl>"
+        legacy = []
+        for cid in ("2001", "2002"):
+            d = P.inputs / "cases" / "details" / cid; d.mkdir(parents=True)
+            (d / "detail.html").write_text(html(cid, "Có áp dụng | 0 | 08/2016/AL").replace("<dl>", junk + "<dl>", 1), encoding="utf-8")
+            (d / "full_text.txt").write_text("TRANG CHỦ\nBản án", encoding="utf-8"); make_pdf(d / "judgment_0.pdf", txt(cid))
+            legacy.append({"case_id": cid, "url": f"u{cid}", "kind": "Bản án", "judgment_number": f"{cid}/2017/HNGĐ-ST", "judgment_date": "22/09/2017",
+                           "court": "Tòa án nhân dân huyện A, tỉnh B", "fields": {"Cấp xét xử": "Sơ thẩm", "Loại vụ/việc": "Hôn nhân và gia đình"}, "full_text": "TRANG CHỦ\nBản án"})
+        with zipfile.ZipFile(P.inputs / "old.zip", "w") as z: z.writestr("x/judgments.jsonl", "\n".join(json.dumps(r, ensure_ascii=False) for r in legacy))
+        P.extracted.mkdir(parents=True, exist_ok=True); (P.extracted / "judgments.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in legacy), encoding="utf-8")
+        pipeline.stage_judgments_process(P, prog, log=q)                                  # như notebook cũ: toàn lỗi 'quá ngắn'
+        self.assertEqual(len(pipeline.diagnose(P)["error_reasons"]), 1)
+        pipeline.stage_judgments_ingest(P, prog, log=q)                                   # ingest kiểu cũ làm hỏng (không có bản sao legacy)
+        (P.extracted / "judgments.legacy.jsonl").unlink(missing_ok=True)
+        after = pipeline.rebuild_after_fix(P, prog, log=q)
+        self.assertTrue(after["legacy_backup_exists"]); self.assertEqual(after["short_text_<200"], 0)
+        rec = {r["case_id"]: r for r in read_jsonl(P.extracted / "judgments.jsonl")}["2001"]
+        self.assertEqual(rec["text_source"], "pdf"); self.assertNotIn("Thẩm phán", rec["fields"]); self.assertIn("Thẩm phán", rec["fields_extra"]); self.assertEqual(rec["fields"]["Cấp xét xử"], "Sơ thẩm")
+        pipeline.stage_judgments_process(P, prog, log=q)
+        self.assertEqual(pipeline.diagnose(P)["error_reasons"], [])
+        self.assertEqual(sum(1 for _ in read_jsonl(P.judg_dir / "judgments.jsonl")), 2)
+
+    def test_recover_legacy_from_old_zip(self):
+        root = Path(tempfile.mkdtemp()); P = pipeline.make_paths(root); P.inputs.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(P.inputs / "old.zip", "w") as z: z.writestr("x/judgments.jsonl", json.dumps({"case_id": "9", "court": "T"}) + "\n")
+        pipeline.recover_legacy(P, Progress(P.progress), log=lambda *a: None)
+        self.assertEqual(next(read_jsonl(P.extracted / "judgments.legacy.jsonl"))["court"], "T")
+
     def test_windows_and_verify(self):
         text = "Mở đầu.\nNHẬN ĐỊNH CỦA TÒA ÁN:\n[1] Hội đồng xét xử áp dụng Án lệ số 08/2016/AL. Tiếp theo là câu khác.\nQUYẾT ĐỊNH:\nXong."
         from anlebench.judgment_ingest import segment

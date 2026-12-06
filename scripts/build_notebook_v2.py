@@ -190,6 +190,16 @@ for r in random.Random(0).sample(recs, min(3, len(recs))):
     print("  văn bản:", (r.get("full_text") or "")[:300].replace("\\n", " ⏎ "))
 ''')
 
+code('''
+# ===== CELL 6b: CHẨN ĐOÁN + KHÔI PHỤC (chạy khi ô 7 báo nhiều bản án lỗi) =====
+d = pipeline.diagnose(P)
+for k, v in d.items(): print(f"{k:<24}", v)
+# Có lỗi cũ trong shard (vd 'văn bản quá ngắn' vì full_text của crawler kém) hoặc chưa có bản sao judgments gốc → khôi phục một lần:
+if d["error_reasons"] or not d["legacy_backup_exists"]:
+    d = pipeline.rebuild_after_fix(P, prog, source=JUDGMENT_SOURCE, pdf_mode=PDF_MODE, ocr=OCR)
+    print("→ giờ chạy ô 7 để xử lý lại các bản án")
+''')
+
 md("""## Giai đoạn 7 — Xử lý bản án theo luật (như cũ)
 Làm sạch, chia đoạn (NỘI DUNG VỤ ÁN / NHẬN ĐỊNH / QUYẾT ĐỊNH), điều luật → `prov_id`, án lệ có **số nêu rõ**. Shard cũ được giữ; chỉ vụ mới được xử lý.
 Nếu bạn **đổi nguồn văn bản** cho các vụ đã xử lý (vd bật `PDF_MODE="always"`) thì chạy `pipeline.reset_judgment_shards(P, prog)` rồi chạy lại ô này (shard và cache cũ được chuyển sang `backup_<giờ>`).

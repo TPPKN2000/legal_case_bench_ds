@@ -12,7 +12,7 @@ Lưu ý trung thực: cấu trúc HTML thật của congbobanan.toaan.gov.vn KH�
 heuristic (dl/dt/dd, bảng, dòng 'Nhãn: giá trị'); hãy dùng ô "xem thử" của notebook để kiểm tra trên vài vụ thật.
 """
 from __future__ import annotations
-import csv, io, json, re, time, zipfile
+import csv, io, json, re, shutil, time, zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
@@ -189,12 +189,14 @@ def parse_detail_html(html: str) -> dict:
             if lab is not None and _txt(lab).endswith((":", "：")):
                 rest = t[len(_txt(lab)):].strip()
                 if rest: put(_txt(lab), rest)
+    def known(k): f = fold(k); return "an le" in f or any(f == x or f.startswith(x) for x in _KNOWN)
+    extra = {k: v for k, v in fields.items() if not known(k)}; fields = {k: v for k, v in fields.items() if known(k)}
     title = _txt(s.find("h1")) or _txt(s.find("h2")) or _txt(s.title)
     canon = s.find("link", rel="canonical"); og = s.find("meta", property="og:url")
     url = (canon.get("href") if canon else None) or (og.get("content") if og else None)
     links = [{"text": _txt(a)[:200], "href": a.get("href")} for a in s.find_all("a", href=True)
              if re.search(r"(?i)an.?le|án lệ", a.get("href", "") + " " + _txt(a))]
-    return {"title": title, "fields": fields, "url": url, "anle_links": links[:20], "ok": bool(fields or title)}
+    return {"title": title, "fields": fields, "fields_extra": dict(list(extra.items())[:40]), "url": url, "anle_links": links[:20], "ok": bool(fields or title)}
 
 
 _AL_TOKEN = re.compile(r"(\d{1,3})\s*/\s*(\d{4})\s*/\s*AL\b", re.I)
@@ -231,7 +233,7 @@ def build_rec(cid: str, case: dict, rd: _Reader, listing_row: dict | None = None
               good_score: float = 0.7) -> dict:
     """pdf_mode: 'fallback' (chỉ đọc PDF khi full_text thiếu/kém) | 'always' | 'never'."""
     listing_row = listing_row or {}; info: dict = {}; cand: dict[str, str] = {}; sources: dict = {}
-    det = {"title": "", "fields": {}, "url": None, "anle_links": [], "ok": False}; html = ""
+    det = {"title": "", "fields": {}, "fields_extra": {}, "url": None, "anle_links": [], "ok": False}; html = ""
     if case["html"]:
         try:
             html = decode_bytes(rd.read(case["html"])); det = parse_detail_html(html)
@@ -270,7 +272,37 @@ def build_rec(cid: str, case: dict, rd: _Reader, listing_row: dict | None = None
     return {"case_id": cid, "url": det["url"] or listing_row.get("url"), "kind": listing_row.get("kind") or kind, "title": title,
             "judgment_number": num, "judgment_date": date, "court": court, "published": pick("ngay cong bo", "ngay dang") or listing_row.get("published", ""),
             "fields": fields, "full_text": cand.get(best, "") if best else "", "text_source": best, "text_sources": sources,
-            "portal_applied": hint["applied"], "portal_anle_ids": hint["ids"], "portal_anle_raw": hint["raw"], "html_parsed": det["ok"]}
+            "portal_applied": hint["applied"], "portal_anle_ids": hint["ids"], "portal_anle_raw": hint["raw"], "html_parsed": det["ok"], "fields_extra": det["fields_extra"]}
+
+
+def _empty(v): return v is None or v == "" or v == [] or v == {}
+
+
+def merge_rec(old: dict | None, new: dict) -> dict:
+    """Gộp bản ghi cũ (crawler) với bản mới (3 dạng): giá trị RỖNG của bản mới KHÔNG bao giờ ghi đè giá trị có của bản cũ;
+    fields gộp theo khoá; văn bản chọn bản có điểm 'giống bản án' cao hơn."""
+    if not old: return dict(new)
+    out = dict(old)
+    for k, v in new.items():
+        if k in ("fields", "full_text", "text_source", "text_sources"): continue
+        if not _empty(v): out[k] = v
+    out["fields"] = {**(old.get("fields") or {}), **{k: v for k, v in (new.get("fields") or {}).items() if not _empty(v)}}
+    ot, nt = old.get("full_text") or "", new.get("full_text") or ""
+    use_new = bool(nt.strip()) and (not ot.strip() or text_quality(nt)["score"] >= text_quality(ot)["score"])
+    out["full_text"] = nt if use_new else ot
+    out["text_source"] = new.get("text_source") if use_new else "legacy"
+    out["text_sources"] = {**(new.get("text_sources") or {}), "legacy": text_quality(ot)} if ot.strip() else new.get("text_sources")
+    return out
+
+
+def recover_legacy(inputs_dir, out_dir, log=print) -> str:
+    """Khôi phục judgments.legacy.jsonl từ zip cũ trong inputs/ (zip có judgments.jsonl của crawler)."""
+    for z in sorted(Path(inputs_dir).glob("*.zip")):
+        with zipfile.ZipFile(z) as zf:
+            n = next((x for x in zf.namelist() if x.replace("\\", "/").endswith("judgments.jsonl")), None)
+            if n:
+                dst = ensure_dir(out_dir) / "judgments.legacy.jsonl"; dst.write_bytes(zf.read(n)); log("đã khôi phục từ", z.name, "→", dst); return str(dst)
+    raise FileNotFoundError("không thấy zip nào có judgments.jsonl trong inputs/")
 
 
 # ------------------------------------------------------------------ giai đoạn (chạy tiếp được)
@@ -279,7 +311,7 @@ def ingest(source, out_dir, pdf_mode="fallback", ocr=False, time_budget_s=None, 
 
     judgments.jsonl cũ (nếu có) được GIỮ cho các case_id mà lần nạp này không có; case_id trùng → bản mới thắng."""
     out_dir = ensure_dir(out_dir); stream = out_dir / "ingest_v2.jsonl"
-    repair_jsonl(stream)
+    repair_jsonl(stream); first_run_had_stream = stream.exists() and stream.stat().st_size > 0
     done = {str(r.get("case_id")) for r in read_jsonl(stream)}
     d = discover(source); rd = _Reader(d); listing = rd.listing(); ids = sorted(d["cases"], key=lambda x: (len(x), x))
     t0 = time.monotonic(); n_new = 0; stopped = False
@@ -296,18 +328,23 @@ def ingest(source, out_dir, pdf_mode="fallback", ocr=False, time_budget_s=None, 
             if len(buf) >= 25:
                 append_jsonl(stream, buf); buf = []
                 if progress: progress.update(stage, force=True, done=len(done), total=len(ids))
-                log(f"  [ingest] {len(done)}/{len(ids)}")
+                if len(done) // 250 != (len(done) - 25) // 250 or len(done) == len(ids): log(f"  [ingest] {len(done)}/{len(ids)}")
         if buf: append_jsonl(stream, buf)
     finally:
         rd.close()
     complete = (not stopped) and (not limit or len(done) >= len(ids))
     latest = {}
     for r in read_jsonl(stream): latest[str(r["case_id"])] = r
-    legacy = {str(r.get("case_id")): r for r in read_jsonl(out_dir / "judgments.jsonl")} if (out_dir / "judgments.jsonl").exists() else {}
+    cur, leg = out_dir / "judgments.jsonl", out_dir / "judgments.legacy.jsonl"
+    if not leg.exists() and cur.exists() and not first_run_had_stream:      # lần nạp đầu: sao lưu bản cũ (nguồn sự thật cho metadata)
+        shutil.copyfile(cur, leg)
+    legacy = {str(r.get("case_id")): r for r in read_jsonl(leg)} if leg.exists() else {}
+    if not legacy and cur.exists() and first_run_had_stream:
+        log("  ⚠ không còn bản judgments.jsonl cũ để bổ sung metadata: chạy pipeline.recover_legacy(P, prog) rồi chạy lại ô nạp")
     merged = dict(legacy)
     for cid, r in latest.items():
         if r.get("error") and cid in legacy: continue      # bản mới lỗi → giữ bản cũ
-        merged[cid] = {**legacy.get(cid, {}), **r}
+        merged[cid] = merge_rec(legacy.get(cid), r)
     write_jsonl(out_dir / "judgments.jsonl", merged.values())
     write_jsonl(out_dir / "portal_hints.jsonl", ({"case_id": c, "portal_applied": r.get("portal_applied"), "portal_anle_ids": r.get("portal_anle_ids") or [],
                                                   "portal_anle_raw": r.get("portal_anle_raw") or ""} for c, r in merged.items()))

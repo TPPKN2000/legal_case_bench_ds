@@ -187,8 +187,11 @@ class HFChatLLM(LLM):
             from transformers import BitsAndBytesConfig
             kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16, bnb_4bit_quant_type="nf4")
         else:
-            kw["torch_dtype"] = getattr(torch, dtype)
-        self.model = AutoModelForCausalLM.from_pretrained(model_id, **kw).eval(); self.torch = torch
+            kw["dtype"] = getattr(torch, dtype)
+        try: self.model = AutoModelForCausalLM.from_pretrained(model_id, **kw).eval()
+        except TypeError:       # transformers cũ chưa nhận 'dtype'
+            kw["torch_dtype"] = kw.pop("dtype", torch.float16); self.model = AutoModelForCausalLM.from_pretrained(model_id, **kw).eval()
+        self.torch = torch
 
     def _chat(self, user: str) -> str:
         return self.tok.apply_chat_template([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}], tokenize=False, add_generation_prompt=True)

@@ -166,3 +166,51 @@ def stage_citations_llm(P: Paths, prog: Progress, cfg=None, llm=None, time_budge
 
 def stage_citations_merge(P: Paths, prog: Progress, cfg=None, llm_name=None, log=print) -> dict:
     return citations_v2.stage_citations_merge(P, prog, cfg=cfg, llm_name=llm_name, log=log)
+
+
+def recover_legacy(P: Paths, prog: Progress, log=print) -> str:
+    return judgment_sources.recover_legacy(P.inputs, P.extracted, log=log)
+
+
+def retry_judgment_errors(P: Paths, prog: Progress, log=print) -> int:
+    """Xoá các bản ghi LỖI khỏi shard (chúng đang bị coi là 'đã xong') để judgments_process xử lý lại; giữ nguyên bản ghi thành công."""
+    n = 0
+    for f in sorted((P.judg_dir / "shards").glob("part-*.jsonl")):
+        rows = list(read_jsonl(f)); keep = [r for r in rows if "error" not in r]; n += len(rows) - len(keep)
+        if len(keep) != len(rows): write_jsonl(f, keep)
+    prog.reset("judgments_process"); log(f"đã bỏ {n} bản ghi lỗi; chạy lại ô xử lý bản án"); return n
+
+
+def diagnose(P: Paths, top: int = 8) -> dict:
+    """Vì sao bản án bị lỗi? → thống kê lý do + chất lượng nguồn nạp (in ra gọn)."""
+    from collections import Counter
+    import re as _re
+    errs = Counter(); ex = {}
+    for f in sorted((P.judg_dir / "shards").glob("part-*.jsonl")):
+        for r in read_jsonl(f):
+            if "error" in r:
+                k = _re.sub(r"\d+", "N", r["error"])[:110]; errs[k] += 1; ex.setdefault(k, r["case_id"])
+    recs = list(read_jsonl(P.extracted / "judgments.jsonl")) if (P.extracted / "judgments.jsonl").exists() else []
+    miss = lambda k: sum(1 for r in recs if not str(r.get(k) or "").strip())
+    out = {"n_records": len(recs), "empty_full_text": miss("full_text"), "short_text_<200": sum(1 for r in recs if len((r.get("full_text") or "").strip()) < 200),
+           "empty_judgment_date": miss("judgment_date"), "empty_court": miss("court"), "empty_judgment_number": miss("judgment_number"),
+           "text_source": dict(Counter(r.get("text_source") or "none" for r in recs)),
+           "legacy_backup_exists": (P.extracted / "judgments.legacy.jsonl").exists(),
+           "portal_ids_per_case": dict(sorted(Counter(len(r.get("portal_anle_ids") or []) for r in recs).items())),
+           "portal_top_ids": Counter(i for r in recs for i in (r.get("portal_anle_ids") or [])).most_common(5),
+           "error_reasons": [(k, n, ex[k]) for k, n in errs.most_common(top)]}
+    return out
+
+
+def rebuild_after_fix(P: Paths, prog: Progress, source=None, pdf_mode="fallback", ocr=False, log=print) -> dict:
+    """Quy trình khôi phục MỘT LẦN khi shard cũ toàn lỗi (vd full_text của crawler quá ngắn): khôi phục judgments.jsonl gốc → nạp lại
+    (gộp, không ghi đè bằng giá trị rỗng, văn bản lấy bản tốt nhất, thường là PDF) → bỏ bản ghi lỗi để ô xử lý bản án làm lại. Idempotent."""
+    before = diagnose(P)
+    log("trước khi sửa:", {k: before[k] for k in ("n_records", "short_text_<200", "empty_judgment_date", "empty_court")}, before["error_reasons"][:3])
+    if not (P.extracted / "judgments.legacy.jsonl").exists():
+        try: recover_legacy(P, prog, log=log)
+        except FileNotFoundError: log("không có zip cũ chứa judgments.jsonl trong inputs/: dùng dữ liệu hiện có")
+    stage_judgments_ingest(P, prog, source=source, pdf_mode=pdf_mode, ocr=ocr, log=log)
+    retry_judgment_errors(P, prog, log=log)
+    after = diagnose(P); log("sau khi gộp:", {k: after[k] for k in ("n_records", "short_text_<200", "empty_judgment_date", "empty_court", "text_source")})
+    return after
