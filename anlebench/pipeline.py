@@ -15,9 +15,9 @@ from pathlib import Path
 
 from .common import ensure_dir, read_jsonl, write_json, write_jsonl
 from .progress import Progress
-from . import anle_json, judgment_ingest, validate_outputs, schemas_ext
+from . import anle_json, judgment_ingest, validate_outputs, schemas_ext, judgment_sources, citations_v2
 
-STAGES = ["setup", "schemas", "anle_json", "judgments_unzip", "judgments_process", "validate"]
+STAGES = ["setup", "schemas", "anle_json", "judgments_unzip", "judgments_ingest", "judgments_process", "citations_llm", "citations_merge", "validate"]
 
 
 @dataclass
@@ -133,3 +133,36 @@ def stage_validate(P: Paths, prog: Progress, repo_dir, log=print) -> dict:
     (prog.done if rep["ok"] else prog.fail)(stage, **({"n_ok": sum(v.get("n", 0) for v in rep["files"].values())} if rep["ok"] else {"error": f"schema errors: {bad}; cross: {rep['cross']['errors'][:3]}"}))
     log("[validate] OK" if rep["ok"] else f"[validate] LỖI {bad} {rep['cross']['errors'][:3]}")
     return rep
+
+
+# ---------------------------------------------------------------- v2: nạp 3 dạng (detail.html / full_text.txt / judgment_N.pdf)
+def stage_judgments_ingest(P: Paths, prog: Progress, source=None, pdf_mode="fallback", ocr=False, time_budget_s=None, limit=None, log=print, good_score=0.7) -> dict:
+    """Thay cho judgments_unzip khi bản án ở dạng thư mục vụ án (details/<case_id>/...). Ghi work/judgments_extracted/judgments.jsonl
+    cùng định dạng cũ → judgments_process chạy tiếp bình thường. Chạy lại để tiếp tục (ingest_v2.jsonl được ghi nối tiếp)."""
+    try:
+        src = judgment_sources.find_cases_source(P.inputs, source)
+    except FileNotFoundError as e:
+        prog.pause("judgments_ingest", str(e)[:300]); raise
+    rep = judgment_sources.ingest(src, P.extracted, pdf_mode=pdf_mode, ocr=ocr, time_budget_s=time_budget_s, limit=limit, progress=prog, log=log, good_score=good_score)
+    log(f"[ingest] {rep['n_ingested']}/{rep['n_cases_in_source']} vụ; nguồn văn bản {rep['text_source']}; không có văn bản: {rep['no_text']}; "
+        f"nhãn cổng 'áp dụng án lệ' đọc được: {rep['portal_applied']}")
+    return rep
+
+
+def reset_judgment_shards(P: Paths, prog: Progress, log=print) -> str:
+    """Đưa shard xử lý bản án (và cache LLM) sang thư mục sao lưu để xử lý lại từ đầu (vd sau khi đổi nguồn văn bản)."""
+    import time
+    tag = time.strftime("%Y%m%d_%H%M%S"); dst = ensure_dir(P.judg_dir / f"backup_{tag}")
+    for name in ("shards", "llm_cache"):
+        d = P.judg_dir / name
+        if d.exists(): d.rename(dst / name)
+    for st in ("judgments_process", "citations_llm", "citations_merge"): prog.reset(st)
+    log("đã chuyển sang", dst); return str(dst)
+
+
+def stage_citations_llm(P: Paths, prog: Progress, cfg=None, llm=None, time_budget_s=None, limit=None, log=print) -> dict:
+    return citations_v2.stage_citations_llm(P, prog, cfg=cfg, llm=llm, time_budget_s=time_budget_s, limit=limit, log=log)
+
+
+def stage_citations_merge(P: Paths, prog: Progress, cfg=None, llm_name=None, log=print) -> dict:
+    return citations_v2.stage_citations_merge(P, prog, cfg=cfg, llm_name=llm_name, log=log)

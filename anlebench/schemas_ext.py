@@ -69,6 +69,21 @@ def _patch_precedents(path: Path) -> bool:
     path.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8"); return True
 
 
+CIT_EXTRA = {
+    "method": {"type": "string", "enum": ["rule", "rule+llm", "llm", "rules_retrieval"], "description": "cách trích: luật / luật + LLM xác nhận / LLM / BM25 (không LLM)"},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "evidence": {"type": "string", "description": "đoạn trích NGUYÊN VĂN trong bản án nơi nhắc án lệ (đã kiểm chứng)"},
+    "resolution": {"type": "string", "enum": ["explicit", "retrieval_llm", "retrieval"], "description": "mã án lệ lấy từ số nêu rõ hay do chọn trong danh sách ứng viên"},
+    "needs_review": {"type": "boolean"},
+}
+
+
+def _patch_judgments_v2(j: dict) -> dict:
+    items = j["properties"]["citations_precedent"]["items"]
+    items["properties"].update(CIT_EXTRA)
+    return j
+
+
 def apply(schemas_dir=None) -> list[str]:
     d = Path(schemas_dir) if schemas_dir else ROOT / "schemas"
     d.mkdir(parents=True, exist_ok=True); done = []
@@ -80,6 +95,7 @@ def apply(schemas_dir=None) -> list[str]:
     if jp.exists():
         j = json.loads(jp.read_text(encoding="utf-8"))
         j.setdefault("properties", {})["source"] = SOURCE_PROP
+        _patch_judgments_v2(j)
         jp.write_text(json.dumps(j, ensure_ascii=False, indent=2), encoding="utf-8"); done.append("judgments(+source)")
     else:
         print("[WARN] chưa có judgments.schema.json — chạy build_schemas.py trước", file=sys.stderr)

@@ -45,7 +45,8 @@ def validate_outputs(files: dict[str, str], schemas_dir=None, max_errors: int = 
                 c["errors"].append(f"{jid}: span {kind} {[a, b]} ngoài text_clean (len={n})"); break
         for x in j["citations_precedent"]:
             a, b = x["citing_sentence_span"]
-            if "án lệ" not in t["text_clean"][a:b].lower():
+            seg = t["text_clean"][a:b].lower()
+            if "án lệ" not in seg and "/al" not in seg.replace(" ", ""):
                 c["errors"].append(f"{jid}: câu trích dẫn {x['precedent_id']} không chứa 'án lệ'")
             if prec and x["precedent_id"] not in prec:
                 c["warnings"].append(f"{jid}: {x['precedent_id']} không có trong precedents (corpus 91 án lệ?)")
