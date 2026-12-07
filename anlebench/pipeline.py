@@ -214,3 +214,8 @@ def rebuild_after_fix(P: Paths, prog: Progress, source=None, pdf_mode="fallback"
     retry_judgment_errors(P, prog, log=log)
     after = diagnose(P); log("sau khi gộp:", {k: after[k] for k in ("n_records", "short_text_<200", "empty_judgment_date", "empty_court", "text_source")})
     return after
+
+
+def collect_debug_bundle(P: Paths, source=None, n=300, log=print) -> dict:
+    from . import debug_bundle
+    return debug_bundle.collect(P, source=source, n=n, log=log)
